@@ -1,5 +1,6 @@
 import { QuotaError, TransientGenError, generateThread } from '../ai/gemini';
-import { getBrand, getSettings } from '../db';
+import { getBrand, getSettings, jsonArr } from '../db';
+import { checkParts } from '../ai/compliance';
 import type { Env, Post, Settings } from '../types';
 import { REGULATED_INDUSTRIES } from '../types';
 import { addDays, iso, localDate, zonedToUtc } from '../util/time';
@@ -57,6 +58,7 @@ export async function runCron(env: Env, now = new Date()): Promise<void> {
   const pending = auto || !!(await env.DB.prepare(`SELECT 1 FROM posts WHERE brand_id=? AND status IN ('scheduled','publishing','unknown') LIMIT 1`).bind(brand.id).first());
   if (pending) {
     await step('reconcile', () => reconcile(env, now));
+    if (auto) await step('overdue', async () => { await releaseOverdue(env, now); });
     await step('publish', () => publishDue(env, now, !auto));
   }
   if (auto) await step('generate', () => ensureSlots(env, now));
@@ -159,6 +161,56 @@ export async function ensureSlots(env: Env, now: Date): Promise<void> {
   }
 }
 
+/**
+ * 審核逾時自動發布：審核模式下，AI 依排程寫好的草稿到了預定時間還沒人審，不讓它卡著錯過流量。
+ * - 剛過預定時間（2 小時內）：馬上發。
+ * - 更早就錯過的（積壓）：不一次全發，每個帳號每天多發 1 篇，排在原本時段的 4 小時後，新的先發。
+ * 只處理「排程自動生成」且通過內容檢查的草稿；手動、ChatGPT 存進來的草稿與受監管產業不動。核准人記為 overdue。
+ */
+const OVERDUE_NOW_MS = 2 * 3600000;
+const BACKLOG_SHIFT_MS = 4 * 3600000;
+const DAY_MS = 86400000;
+export async function releaseOverdue(env: Env, now: Date): Promise<number> {
+  const brand = await getBrand(env);
+  const s = await getSettings(env, brand.id);
+  if (!s.overdue_publish || REGULATED_INDUSTRIES.includes(brand.industry)) return 0;
+  const rows = (await env.DB.prepare(
+    `SELECT p.id,p.account_id,p.scheduled_at,p.parts,p.content FROM posts p LEFT JOIN threads_accounts a ON a.id=p.account_id
+     WHERE p.brand_id=? AND p.status='draft' AND p.slot_key IS NOT NULL AND p.error_message IS NULL AND COALESCE(p.content,'')<>''
+       AND p.scheduled_at<=? AND (p.account_id IS NULL OR a.status='ok')
+     ORDER BY p.scheduled_at DESC LIMIT 50`,
+  ).bind(brand.id, iso(now)).all<any>()).results;
+  const next = new Map<number, number>();
+  let n = 0;
+  for (const r of rows) {
+    const issues = checkParts(partsOf(r), { industry: brand.industry, bannedWords: jsonArr(s.banned_words) });
+    if (issues.length) {
+      await env.DB.prepare(`UPDATE posts SET error_message=?,updated_at=? WHERE id=? AND status='draft'`).bind(`內容檢查未通過：${issues.join('；')}`, iso(now), r.id).run();
+      continue;
+    }
+    let at = now.getTime();
+    if (now.getTime() - Date.parse(r.scheduled_at) > OVERDUE_NOW_MS) {
+      const key = r.account_id ?? 0;
+      if (!next.has(key)) {
+        // 原本時段的 4 小時後；今天已過就從明天開始；已經有積壓排程的話接在最後一篇的隔天
+        const t = Date.parse(r.scheduled_at) + BACKLOG_SHIFT_MS;
+        let base = now.getTime() - ((now.getTime() - t) % DAY_MS + DAY_MS) % DAY_MS; // 今天同一時刻
+        while (base < now.getTime() + 10 * 60000) base += DAY_MS;
+        const last = await env.DB.prepare(`SELECT MAX(scheduled_at) m FROM posts WHERE brand_id=? AND account_id IS ? AND approved_by='overdue' AND status IN ('scheduled','publishing') AND scheduled_at>?`)
+          .bind(brand.id, r.account_id ?? null, new Date(now.getTime() + 5 * 60000).toISOString()).first<{ m: string | null }>();
+        if (last?.m && Date.parse(last.m) + DAY_MS > base) base = Date.parse(last.m) + DAY_MS;
+        next.set(key, base);
+      }
+      at = next.get(key)!; next.set(key, at + DAY_MS);
+    }
+    const c = await env.DB.prepare(`UPDATE posts SET status='scheduled',approved_by='overdue',scheduled_at=?,seen_at=COALESCE(seen_at,?),updated_at=? WHERE id=? AND status='draft'`)
+      .bind(new Date(at).toISOString(), iso(now), iso(now), r.id).run();
+    n += c.meta.changes;
+  }
+  if (n) await logEvent(env, brand.id, 'info', 'overdue_publish', `${n} 則草稿超過預定時間沒有審核，已自動排程發布`);
+  return n;
+}
+
 export async function publishDue(env: Env, now: Date, humanOnly = false): Promise<void> {
   const brand = await getBrand(env);
   const s = await getSettings(env, brand.id);
@@ -167,7 +219,7 @@ export async function publishDue(env: Env, now: Date, humanOnly = false): Promis
   const due = await env.DB.prepare(
     `SELECT p.id,p.parts,p.part_ids,p.content FROM posts p LEFT JOIN threads_accounts a ON a.id=p.account_id
      WHERE p.brand_id=? AND p.status='scheduled' AND p.scheduled_at<=? AND (p.account_id IS NULL OR a.status='ok')
-       AND (?=0 OR COALESCE(p.approved_by,'auto')<>'auto')
+       AND (?=0 OR COALESCE(p.approved_by,'auto') NOT IN ('auto','overdue'))
      ORDER BY p.scheduled_at LIMIT 3`,
   ).bind(brand.id, iso(now), humanOnly ? 1 : 0).all<{ id: number; parts: string | null; part_ids: string | null; content: string }>();
   for (const r of due.results) {

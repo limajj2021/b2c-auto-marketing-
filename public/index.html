@@ -228,7 +228,7 @@ async function homePage() {
   if (failed) todo.push({ dot: 'bad', t: `${failed} 則貼文處理失敗`, s: '查看原因並重試', to: 'posts', seg: 'hist' });
   if (unknown) todo.push({ dot: 'warn', t: `${unknown} 則貼文狀態待核對`, s: '系統正在向 Threads 確認，通常幾分鐘內自動完成', to: 'posts', seg: 'queue' });
   const missed = posts.filter((p) => p.status === 'draft' && p.scheduled_at && Date.parse(p.scheduled_at) < Date.now()).length;
-  if (d.pending_drafts) todo.push({ dot: 'gold', t: `${d.pending_drafts} 則草稿待審核`, s: missed ? `其中 ${missed} 則已錯過預定時間，還沒發出去：核准後會馬上發，或勾選後用「批量排程」排到之後的時段` : '核准後才會依排程發布', to: 'posts', seg: 'draft' });
+  if (d.pending_drafts) todo.push({ dot: 'gold', t: `${d.pending_drafts} 則草稿待審核`, s: missed ? (d.overdue_publish && (d.auto_post_enabled || d.auto_fresh_enabled) ? `其中 ${missed} 則已錯過預定時間：系統會自動排到接下來的時段發出（每個帳號每天多發 1 篇）` : `其中 ${missed} 則已錯過預定時間，還沒發出去：核准後會馬上發，或勾選後用「批量排程」排到之後的時段`) : d.overdue_publish ? '沒在預定時間前審核的，時間到會自動發布' : '核准後才會依排程發布', to: 'posts', seg: 'draft' });
   if (d.leads_enabled && d.inquiries_pending) todo.push({ dot: 'gold', t: `${d.inquiries_pending} 筆留資尚未處理`, s: '聯絡顧客後標記為已處理', to: 'leads', lead: 'pending' });
   const vrows = (d.views_today || []).filter((r) => !ac || r.account_id === ac);
   const noPerm = (d.views_no_permission || []).filter((a) => !ac || a.id === ac);
@@ -252,6 +252,7 @@ async function homePage() {
     <section>${sec('自動化')}<div class="list">
       ${row({ go: false, title: '全自動發文', sub: d.auto_fresh_enabled ? '每個帳號每天 1 篇・AI 讀過去的貼文找沒寫過的題材，寫完直接發布' : '開啟後每天 1 篇，自己找不重複的題材、寫完直接發，不用進系統', end: sw('t0', d.auto_fresh_enabled, '全自動發文') })}
       ${row({ go: false, title: '自動發文', sub: d.auto_post_enabled ? '依排程自動生成並發布' : '已暫停 AI 生成；你核准的貼文仍會照時間發布', end: sw('t1', d.auto_post_enabled, '自動發文') })}
+      ${row({ go: false, title: '審核逾時自動發布', sub: d.overdue_publish ? 'AI 排程寫好的草稿，到了預定時間還沒審核就自動發出，不錯過流量' : '已關閉：草稿一定要有人核准才會發', end: sw('t3', d.overdue_publish, '審核逾時自動發布') })}
       ${d.leads_enabled ? row({ go: false, title: 'LINE 自動接待', sub: d.line_auto_reply_enabled ? '自動回覆選單與 FAQ' : '已暫停', end: sw('t2', d.line_auto_reply_enabled, 'LINE 自動接待') }) : ''}</div></section>
     <section>${sec('最近活動', '')}${audit.length ? `<div class="list">${audit.slice(0, 3).map((a) => row({ go: false, title: esc(ACTION[a.action] || '其他操作'), sub: `${esc(a.actor || '系統')} · ${rel(a.created_at)}` })).join('')}</div>` : `<p class="t-sub">尚無活動紀錄。</p>`}
       <p class="t-sub" style="margin-top:12px">今日 AI 生成 ${d.gen_today}/${d.gen_limit}${audit.length > 3 ? ' · <a href="#/settings/audit">全部紀錄</a>' : ''}</p></section>`);
@@ -269,7 +270,7 @@ async function homePage() {
     if (e.target.checked && !(await confirmSheet('開啟全自動發文？', '開啟', false, '每個帳號每天會自動發 1 篇。AI 會先讀過去的貼文，挑一個沒寫過的題材或觀點，寫完不經審核直接發布。沒通過檢查的會自動重寫，還是不行就跳過、隔天換題材，不會留草稿要你改。'))) { e.target.checked = false; return; }
     return flip('auto_fresh_enabled', '全自動發文')(e);
   };
-  $('#t1').onchange = flip('auto_post_enabled', '自動發文'); $('#t2')?.addEventListener('change', flip('line_auto_reply_enabled', 'LINE 自動接待'));
+  $('#t1').onchange = flip('auto_post_enabled', '自動發文'); $('#t3').onchange = flip('overdue_publish', '審核逾時自動發布'); $('#t2')?.addEventListener('change', flip('line_auto_reply_enabled', 'LINE 自動接待'));
 }
 
 let ACCTS = [];
@@ -474,7 +475,7 @@ function postCard(p, seg) {
   const st = genRetrying(p) ? ['等待重試', 'warn'] : PST[p.status] || [p.status, ''];
   const metric = (ic, v, label) => v !== null && v !== undefined ? `<span class="pm" title="${label}">${ic} ${nf(v)}</span>` : '';
   const sel = SELMODE && seg === 'draft';
-  const flags = [genRetrying(p) ? `<span class="pflag">下次重試 ${hhmm(p.next_gen_at)}</span>` : p.error_message ? `<span class="pflag bad">${p.status === 'draft' ? '需修改' : '需處理'}</span>` : '', p.source_post_id ? '<span class="pflag">改寫</span>' : ''].join('');
+  const flags = [genRetrying(p) ? `<span class="pflag">下次重試 ${hhmm(p.next_gen_at)}</span>` : p.error_message ? `<span class="pflag bad">${p.status === 'draft' ? '需修改' : '需處理'}</span>` : '', p.source_post_id ? '<span class="pflag">改寫</span>' : '', p.approved_by === 'overdue' ? '<span class="pflag">逾時自動發布</span>' : ''].join('');
   return `<button class="pcard${sel && SEL.has(p.id) ? ' on' : ''}${needsFix(p) ? ' fail' : ''}" data-act="post" data-id="${p.id}">
     ${sel ? `<span class="pcheck" aria-hidden="true">${SEL.has(p.id) ? '✓' : ''}</span>` : ''}
     ${seg === 'queue' && when ? `<span class="ptime">${hhmm(when)}</span>` : ''}
