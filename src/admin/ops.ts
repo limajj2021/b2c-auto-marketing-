@@ -111,7 +111,7 @@ export async function handleOps(env: Env, req: Request): Promise<Response> {
         (SELECT COUNT(*) FROM inquiries i WHERE i.brand_id=b.id AND i.created_at>=? AND i.created_at<?) leads,
         (SELECT COUNT(*) FROM inquiries i WHERE i.brand_id=b.id AND i.handling_status='pending') leads_pending,
         (SELECT COUNT(*) FROM posts p WHERE p.brand_id=b.id AND p.status='published' AND p.published_at>=? AND p.published_at<?) published,
-        (SELECT COUNT(*) FROM posts p WHERE p.brand_id=b.id AND p.status IN ('failed','unknown','gen_failed')) post_errors,
+        (SELECT COUNT(*) FROM posts p WHERE p.brand_id=b.id AND (p.status IN ('failed','unknown') OR (p.status='gen_failed' AND p.next_gen_at IS NULL AND p.scheduled_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')))) post_errors,
         (SELECT COUNT(*) FROM posts p WHERE p.brand_id=b.id AND p.status='draft') drafts,
         (SELECT COUNT(*) FROM ai_generations g WHERE g.brand_id=b.id AND g.created_at>=? AND g.created_at<?) generations,
         (SELECT COALESCE(SUM(input_tokens+output_tokens),0) FROM ai_generations g WHERE g.brand_id=b.id AND g.created_at>=? AND g.created_at<?) tokens,

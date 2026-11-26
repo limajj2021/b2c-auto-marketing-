@@ -6,7 +6,7 @@ import { resolveCred, type Account } from '../threads/accounts';
 import { listRecent } from '../threads/api';
 import type { Brand, Env, Settings } from '../types';
 import { iso } from '../util/time';
-import { buildPrompt } from './gemini';
+import { TransientGenError, buildPrompt, callWithFallback, geminiError } from './gemini';
 
 export interface Idea { topic: string; angle: string }
 
@@ -79,16 +79,17 @@ export async function ideate(env: Env, brand: Brand, s: Settings, account: Accou
   const avoid: string[] = [];
   for (let round = 0; round < 2; round++) {
     const started = Date.now();
-    const res = await geminiFetch(env)(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY },
-      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: ideaPrompt(brand, s, account, history, avoid) }] }], generationConfig: { temperature: 1, maxOutputTokens: 400, responseMimeType: 'application/json' } }),
-    });
+    const body = JSON.stringify({ contents: [{ role: 'user', parts: [{ text: ideaPrompt(brand, s, account, history, avoid) }] }], generationConfig: { temperature: 1, maxOutputTokens: 400, responseMimeType: 'application/json' } });
+    const { res, model: used } = await callWithFallback(env, model, (m) => geminiFetch(env)(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY }, body,
+    }));
+    // Gemini 忙碌：交給排程稍後重試（不算失敗次數）
+    if (!res.ok) { const e = await geminiError(res.clone()); if (e instanceof TransientGenError) throw e; }
     const data: any = await res.json().catch(() => ({}));
     const raw: string = data?.candidates?.[0]?.content?.parts?.map((p: any) => p.text ?? '').join('') ?? '';
     const idea = res.ok ? parseIdea(raw) : null;
     await env.DB.prepare(`INSERT INTO ai_generations(brand_id,provider,model,prompt_version,input_tokens,output_tokens,status,result,error_message,duration_ms,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
-      .bind(brand.id, 'gemini', model, 'idea', data?.usageMetadata?.promptTokenCount ?? 0, data?.usageMetadata?.candidatesTokenCount ?? 0, idea ? 'ok' : 'failed', idea ? JSON.stringify(idea) : null, idea ? null : `找題材失敗（HTTP ${res.status}）`, Date.now() - started, iso(now)).run();
+      .bind(brand.id, 'gemini', used, 'idea', data?.usageMetadata?.promptTokenCount ?? 0, data?.usageMetadata?.candidatesTokenCount ?? 0, idea ? 'ok' : 'failed', idea ? JSON.stringify(idea) : null, idea ? null : `找題材失敗（HTTP ${res.status}）`, Date.now() - started, iso(now)).run();
     if (!idea) return null;
     const text = `${idea.topic}｜${idea.angle}`;
     if (!history.some((h) => similarity(text, h) >= SIMILAR)) return idea;

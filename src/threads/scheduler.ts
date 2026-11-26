@@ -1,4 +1,4 @@
-import { QuotaError, generateThread } from '../ai/gemini';
+import { QuotaError, TransientGenError, generateThread } from '../ai/gemini';
 import { getBrand, getSettings } from '../db';
 import type { Env, Post, Settings } from '../types';
 import { REGULATED_INDUSTRIES } from '../types';
@@ -19,6 +19,14 @@ const PER_PART = 6;
 const MAX_GEN_ATTEMPTS = 3;
 const STALE_MS = 10 * 60 * 1000;
 const STAGGER_MIN = 20; // 多帳號共用預設時段時，依序錯開分鐘數，避免同時發文
+/**
+ * 明天的貼文在當地時間幾點之後才生成。不在 00:00 生成：所有工作區同一刻打 Gemini 會遇到尖峰忙碌（503）。
+ * 每個工作區再依 id 錯開 0～44 分鐘。
+ */
+const GEN_AFTER = '08:00';
+export const genJitterMin = (brandId: string) => [...brandId].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7) % 45;
+/** Gemini 忙碌時的重試間隔：15 分、30 分、60 分，之後每 2 小時（一直試到發文時間） */
+export const genBackoffMin = (retries: number) => Math.min(15 * 2 ** retries, 120);
 
 export function needsReview(industry: string, s: Pick<Settings, 'posting_mode' | 'require_review'>): boolean {
   if (REGULATED_INDUSTRIES.includes(industry)) return true; // 受監管產業強制人工審核
@@ -81,12 +89,13 @@ export async function ensureSlots(env: Env, now: Date): Promise<void> {
   const fresh = !!s.auto_fresh_enabled;
   const review = fresh ? REGULATED_INDUSTRIES.includes(brand.industry) : needsReview(brand.industry, s);
   const today = localDate(now, brand.timezone);
+  const tomorrowOk = now.getTime() >= zonedToUtc(today, GEN_AFTER, brand.timezone).getTime() + genJitterMin(brand.id) * 60000;
   let shared = 0;
   for (const a of targets) {
     const e = effective(a, s);
     const offset = a && !a.publishing_times ? (shared++) * STAGGER_MIN * 60000 : 0;
     const times = e.times.slice(0, fresh ? 1 : e.postsPerDay);
-    for (const day of [today, addDays(today, 1)]) {
+    for (const day of tomorrowOk ? [today, addDays(today, 1)] : [today]) {
       for (let i = 0; i < times.length; i++) {
         const at = new Date(zonedToUtc(day, times[i], brand.timezone).getTime() + offset);
         if (at.getTime() < now.getTime() - 3600_000) continue;
@@ -97,7 +106,8 @@ export async function ensureSlots(env: Env, now: Date): Promise<void> {
           .bind(brand.id, a?.id ?? null, 'generating', slot, at.toISOString(), iso(now), iso(now)).run();
         let postId: number | null = ins.meta.changes === 1 ? (ins.meta.last_row_id as number) : null;
         if (postId === null) {
-          const row = await env.DB.prepare(`SELECT id FROM posts WHERE brand_id=? AND slot_key=? AND status='gen_failed' AND gen_attempts<?`).bind(brand.id, slot, MAX_GEN_ATTEMPTS).first<{ id: number }>();
+          const row = await env.DB.prepare(`SELECT id FROM posts WHERE brand_id=? AND slot_key=? AND status='gen_failed' AND gen_attempts<? AND (next_gen_at IS NULL OR next_gen_at<=?)`)
+            .bind(brand.id, slot, MAX_GEN_ATTEMPTS, iso(now)).first<{ id: number }>();
           if (!row) continue;
           const c = await env.DB.prepare(`UPDATE posts SET status='generating',updated_at=? WHERE id=? AND status='gen_failed'`).bind(iso(now), row.id).run();
           if (c.meta.changes !== 1) continue;
@@ -116,7 +126,7 @@ export async function ensureSlots(env: Env, now: Date): Promise<void> {
           if (fresh && g.issues.length) g = await generateThread(env, { topic, account: a, autoPublish: true, fix: g.issues }, now);
           if (fresh && g.issues.length) throw new Error(`自動重寫後內容檢查仍未通過，下一輪換題材重新生成：${g.issues.join('；')}`);
           const status = g.issues.length || review ? 'draft' : 'scheduled';
-          await env.DB.prepare(`UPDATE posts SET content=?,parts=?,status=?,topic_tag=?,generation_id=?,approved_by=?,error_message=?,idea=?,updated_at=? WHERE id=?`)
+          await env.DB.prepare(`UPDATE posts SET content=?,parts=?,status=?,topic_tag=?,generation_id=?,approved_by=?,error_message=?,idea=?,next_gen_at=NULL,updated_at=? WHERE id=?`)
             .bind(g.parts[0], JSON.stringify(g.parts), status, s.topic_tag ? null : g.tag || null, g.generationId, status === 'scheduled' ? 'auto' : null,
               g.issues.length ? `內容檢查未通過：${g.issues.join('；')}` : null, idea, iso(now), postId).run();
         } catch (err) {
@@ -129,6 +139,16 @@ export async function ensureSlots(env: Env, now: Date): Promise<void> {
             await env.DB.prepare(`DELETE FROM posts WHERE id=? AND status='generating'`).bind(postId).run();
             await logEvent(env, brand.id, 'warn', 'threads_generate', `AI 生成額度已達上限，暫停生成：${err.message}`, undefined, { throttleMinutes: 360 });
             return; // 額度不足：停止本輪，保留既有草稿
+          }
+          if (err instanceof TransientGenError) {
+            // Gemini 暫時忙碌：不算失敗次數，隔一段時間自動再試（一直試到發文時間）
+            const row = await env.DB.prepare('SELECT gen_retries FROM posts WHERE id=?').bind(postId).first<{ gen_retries: number }>();
+            const wait = genBackoffMin(row?.gen_retries ?? 0);
+            const next = new Date(now.getTime() + wait * 60000);
+            await env.DB.prepare(`UPDATE posts SET status='gen_failed',gen_retries=gen_retries+1,next_gen_at=?,error_message=?,updated_at=? WHERE id=?`)
+              .bind(iso(next), `AI 目前忙碌，系統會在 ${wait} 分鐘後自動重試（${String(err.message).slice(0, 120)}）`, iso(now), postId).run();
+            await logEvent(env, brand.id, 'warn', 'threads_generate', `AI 忙碌，貼文 #${postId} 將在 ${wait} 分鐘後自動重試`, { account: a?.username ?? null }, { throttleMinutes: 60 });
+            return; // 這一輪其他貼文也會遇到同樣的忙碌，下一輪再說
           }
           await env.DB.prepare(`UPDATE posts SET status='gen_failed',gen_attempts=gen_attempts+1,error_message=?,updated_at=? WHERE id=?`)
             .bind(String((err as Error).message).slice(0, 300), iso(now), postId).run();
@@ -270,7 +290,7 @@ export async function refreshInsights(env: Env, now: Date): Promise<void> {
     if (!cred) continue;
     const m = await postInsights(cred, r.threads_post_id);
     if (m === null) {
-      if (cred.accountId) await env.DB.prepare(`UPDATE threads_accounts SET insights_status='no_permission' WHERE id=?`).bind(cred.accountId).run();
+      if (cred.accountId) await markNoInsights(env, cred.accountId, now);
       await logEvent(env, brand.id, 'warn', 'threads_insights', `@${cred.username ?? ''} 沒有成效數據權限：請在 Meta App 加入 threads_manage_insights 後重新連結`, undefined, { throttleMinutes: 360 });
       continue;
     }
@@ -289,15 +309,29 @@ export async function refreshInsights(env: Env, now: Date): Promise<void> {
  * 今日曝光＝目前累計－base_total。誤差只有每天第一次讀取前的那段（最多約 30 分鐘）。
  */
 const VIEWS_EVERY_MS = 30 * 60000;
+const PROBE_EVERY_MS = 24 * 3600000;
+/** 標記「讀不到成效數據」，並記下檢查時間（24 小時後自動重新檢查） */
+async function markNoInsights(env: Env, accountId: number, now: Date) {
+  await env.DB.prepare(`UPDATE threads_accounts SET insights_status='no_permission' WHERE id=?`).bind(accountId).run();
+  await env.DB.prepare('INSERT INTO insights_probes(account_id,checked_at) VALUES(?,?) ON CONFLICT(account_id) DO UPDATE SET checked_at=excluded.checked_at').bind(accountId, iso(now)).run();
+}
 export async function refreshAccountViews(env: Env, now: Date): Promise<void> {
   const brand = await getBrand(env);
   const today = localDate(now, brand.timezone);
   const since = Math.floor(zonedToUtc(addDays(today, -1), '00:00', brand.timezone).getTime() / 1000);
   const until = Math.floor(now.getTime() / 1000);
   for (const a of await listAccounts(env)) {
-    if (a.status !== 'ok' || (a as any).insights_status === 'no_permission') continue;
+    if (a.status !== 'ok') continue;
+    const noPerm = (a as any).insights_status === 'no_permission';
+    if (noPerm) {
+      // 被標成「沒有成效權限」的帳號：每 24 小時重新試一次，讀得到就自動恢復（常是剛連結時的暫時錯誤），不用重新連結
+      const p = await env.DB.prepare('SELECT checked_at FROM insights_probes WHERE account_id=?').bind(a.id).first<{ checked_at: string }>();
+      if (p && now.getTime() - Date.parse(p.checked_at) < PROBE_EVERY_MS) continue;
+      if (!canAfford(env, 4)) return;
+      await env.DB.prepare('INSERT INTO insights_probes(account_id,checked_at) VALUES(?,?) ON CONFLICT(account_id) DO UPDATE SET checked_at=excluded.checked_at').bind(a.id, iso(now)).run();
+    }
     const row = await env.DB.prepare('SELECT fetched_at,base_total,views FROM account_daily WHERE account_id=? AND day=?').bind(a.id, today).first<{ fetched_at: string; base_total: number | null; views: number }>();
-    if (row && now.getTime() - Date.parse(row.fetched_at) < VIEWS_EVERY_MS) continue;
+    if (!noPerm && row && now.getTime() - Date.parse(row.fetched_at) < VIEWS_EVERY_MS) continue;
     if (!canAfford(env, 3)) return;
     const cred = await resolveCred(env, a.id);
     if (!cred) continue;
@@ -308,8 +342,12 @@ export async function refreshAccountViews(env: Env, now: Date): Promise<void> {
       continue;
     }
     if (r === null) {
-      await env.DB.prepare(`UPDATE threads_accounts SET insights_status='no_permission' WHERE id=?`).bind(a.id).run();
+      if (!noPerm) await markNoInsights(env, a.id, now);
       continue;
+    }
+    if (noPerm) {
+      await env.DB.prepare(`UPDATE threads_accounts SET insights_status='ok' WHERE id=? AND insights_status='no_permission'`).bind(a.id).run();
+      await logEvent(env, brand.id, 'info', 'threads_insights', `@${a.username} 重新檢查後可以讀取成效數據，已自動恢復`);
     }
     const cum = r.views;
     // 今天第一次讀：記下起點。舊資料沒有起點時，用 Threads 最新一天的數字估算今天已經有的曝光

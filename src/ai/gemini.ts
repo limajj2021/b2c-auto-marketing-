@@ -5,7 +5,8 @@ import { REGULATED_INDUSTRIES } from '../types';
 import { localDate, iso, zonedToUtc } from '../util/time';
 import { THREADS_MAX_CHARS, checkParts } from './compliance';
 import { toTag } from '../threads/topic';
-import { geminiFetch } from '../budget';
+import { BudgetError, geminiFetch } from '../budget';
+import { timing } from '../threads/api';
 
 export class QuotaError extends Error {}
 
@@ -241,11 +242,42 @@ export function appendCta(parts: string[], cta: string, url: string): string[] {
 
 async function checkQuota(env: Env, brand: Brand, s: Settings, now: Date): Promise<void> {
   const dayStart = zonedToUtc(localDate(now, brand.timezone), '00:00', brand.timezone).toISOString();
-  const day = await env.DB.prepare('SELECT COUNT(*) c FROM ai_generations WHERE brand_id=? AND created_at>=?').bind(brand.id, dayStart).first<{ c: number }>();
+  // 只算成功的生成：Gemini 忙碌時的失敗呼叫不花 token，也不該吃掉當天額度
+  const day = await env.DB.prepare(`SELECT COUNT(*) c FROM ai_generations WHERE brand_id=? AND created_at>=? AND status='ok'`).bind(brand.id, dayStart).first<{ c: number }>();
   if ((day?.c ?? 0) >= s.daily_gen_limit) throw new QuotaError('每日生成次數已達上限');
   const monthStart = `${localDate(now, brand.timezone).slice(0, 7)}-01T00:00:00.000Z`;
   const tok = await env.DB.prepare('SELECT COALESCE(SUM(input_tokens+output_tokens),0) t FROM ai_generations WHERE brand_id=? AND created_at>=?').bind(brand.id, monthStart).first<{ t: number }>();
   if ((tok?.t ?? 0) >= s.monthly_token_limit) throw new QuotaError('本月 Token 額度已用完');
+}
+
+/** Gemini 暫時忙碌（503/429/5xx、連線失敗）：不是內容或設定的問題，過一陣子再試就會好，不算進失敗次數。 */
+export class TransientGenError extends Error {}
+export const FALLBACK_MODEL = 'gemini-3.5-flash';
+const BUSY = new Set([429, 500, 502, 503, 504]);
+export const isBusy = (status: number) => BUSY.has(status);
+
+/** 先用主要模型；忙碌就稍等一下改用備援模型（備援也失敗就回傳原本的忙碌結果）。連線失敗視為忙碌。 */
+export async function callWithFallback(env: Env, model: string, call: (m: string) => Promise<Response>): Promise<{ res: Response; model: string }> {
+  const attempt = async (m: string): Promise<Response> => {
+    try { return await call(m); } catch (e) {
+      if (e instanceof BudgetError) throw e;
+      throw new TransientGenError(`Gemini 連線失敗：${(e as Error).message}`.slice(0, 200));
+    }
+  };
+  const res = await attempt(model);
+  const fb = env.GEMINI_FALLBACK_MODEL || FALLBACK_MODEL;
+  if (!isBusy(res.status) || fb === model) return { res, model };
+  await timing.sleep(1500);
+  const r2 = await attempt(fb).catch((e) => { if (e instanceof TransientGenError) return null; throw e; });
+  return r2?.ok ? { res: r2, model: fb } : { res, model };
+}
+
+/** 把 Gemini 的錯誤回應轉成錯誤（記下原因，不記內容或金鑰）；忙碌類錯誤用 TransientGenError */
+export async function geminiError(res: Response): Promise<Error> {
+  const eb: any = await res.json().catch(() => ({}));
+  const why = [eb?.error?.status, eb?.error?.message].filter(Boolean).join(' ').replace(/key=[^&\s]+/gi, 'key=***').slice(0, 200);
+  const msg = `Gemini HTTP ${res.status}${why ? `：${why}` : ''}`;
+  return isBusy(res.status) ? new TransientGenError(msg) : new Error(msg);
 }
 
 /** 呼叫 Gemini 產生一串貼文並記錄用量。額度不足丟 QuotaError（呼叫端須保留既有草稿、不再生成）。 */
@@ -265,12 +297,13 @@ export async function generateThread(env: Env, o: GenOpts = {}, now = new Date()
   o = { ...o, pattern, variant, angle: o.angle ?? OPENING_ANGLES[Math.floor(Math.random() * OPENING_ANGLES.length)] };
   const model = env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
   const started = Date.now();
+  let usedModel = model;
   const record = async (status: string, text: string | null, err: string | null, inT = 0, outT = 0) =>
     (await env.DB.prepare(
       `INSERT INTO ai_generations(brand_id,provider,model,prompt_version,input_tokens,output_tokens,status,result,error_message,duration_ms,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-    ).bind(brand.id, 'gemini', model, `${variant}:${pattern}`, inT, outT, status, text, err, Date.now() - started, iso(now)).run()).meta.last_row_id as number;
+    ).bind(brand.id, 'gemini', usedModel, `${variant}:${pattern}`, inT, outT, status, text, err, Date.now() - started, iso(now)).run()).meta.last_row_id as number;
   const max = Math.max(1, s.thread_max ?? 7), min = Math.min(max, Math.max(1, s.thread_min ?? 4));
-  const call = () => geminiFetch(env)(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+  const call = (m: string) => geminiFetch(env)(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY },
     body: JSON.stringify({
@@ -279,22 +312,19 @@ export async function generateThread(env: Env, o: GenOpts = {}, now = new Date()
     }),
   });
   try {
-    let res = await call(), data: any = null, raw = '';
-    // 格式壞掉（JSON 沒寫好、整串塞成一則）或 Gemini 暫時忙碌：自動再寫一次
+    // Gemini 忙碌時先換備援模型試一次；還是忙就丟出「暫時性錯誤」，由排程隔一段時間再試
+    let { res, model: used } = await callWithFallback(env, model, call);
+    usedModel = used;
+    let data: any = null, raw = '';
+    // 格式壞掉（JSON 沒寫好、整串塞成一則）：自動再寫一次
     for (let attempt = 0; attempt < 2; attempt++) {
-      if (attempt) res = await call();
-      if (res.status === 503 && attempt === 0) continue;
+      if (attempt) res = await call(used);
       if (!res.ok) break;
       data = await res.json();
       raw = data?.candidates?.[0]?.content?.parts?.map((p: any) => p.text ?? '').join('') ?? '';
       if (wellFormed(raw, max === 1 ? 1 : Math.min(2, min))) break;
     }
-    if (!res.ok) {
-      // 記下 Gemini 說的原因（例如地區不支援、模型名稱錯誤、金鑰無效），不記任何內容或金鑰
-      const eb: any = await res.json().catch(() => ({}));
-      const why = [eb?.error?.status, eb?.error?.message].filter(Boolean).join(' ').replace(/key=[^&\s]+/gi, 'key=***').slice(0, 200);
-      throw new Error(`Gemini HTTP ${res.status}${why ? `：${why}` : ''}`);
-    }
+    if (!res.ok) throw await geminiError(res);
     if (!raw.trim()) throw new Error('Gemini 回傳空內容');
     if (!wellFormed(raw, max === 1 ? 1 : Math.min(2, min))) throw new Error('AI 回傳的格式不正確（重試後仍失敗），稍後再試');
     const e = effective(o.account ?? null, s);
