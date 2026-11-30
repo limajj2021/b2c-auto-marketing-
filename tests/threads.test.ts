@@ -29,7 +29,8 @@ describe('scheduler', () => {
   it('generates slots once (no duplicates on repeated cron) and logs usage', async () => {
     const env = await makeEnv();
     await env.DB.prepare("UPDATE brand_settings SET posts_per_day=2, posting_mode='A', auto_post_enabled=1").run();
-    const m = mockFetch((u) => gemini()); restore = m.restore;
+    let k = 0; const texts = ['新進同事薪水比你高，你會去談嗎？', '機車修理八千塊，要修還是換？', '房租漲兩千，你會搬家嗎？', '年終只有半個月，該走嗎？'];
+    const m = mockFetch(() => gemini(texts[k++ % texts.length])); restore = m.restore;
     await ensureSlots(env, NOW); await ensureSlots(env, NOW);
     const posts = await env.DB.prepare('SELECT * FROM posts').all<any>();
     expect(posts.results.length).toBe(4); // 今天 + 明天，各 2 篇

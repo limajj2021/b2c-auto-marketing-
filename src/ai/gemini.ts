@@ -6,6 +6,8 @@ import { localDate, iso, zonedToUtc } from '../util/time';
 import { THREADS_MAX_CHARS, checkParts } from './compliance';
 import { toTag } from '../threads/topic';
 import { BudgetError, geminiFetch } from '../budget';
+import { similarity } from '../util/text';
+import { getLearnings } from './learn';
 import { timing } from '../threads/api';
 
 export class QuotaError extends Error {}
@@ -13,12 +15,14 @@ export class QuotaError extends Error {}
 export interface GenResult { generationId: number; parts: string[]; issues: string[]; /** AI 為這篇挑的主題標籤 */ tag: string }
 /** autoPublish：全自動發文，寫完沒人會改，所以不能留空格給人補；fix：上一版沒過檢查的原因，這次要避開 */
 /** variant：底層 Prompt 版本（回測時可指定 v2／v3）；recent：同品牌最近發過或排好的開頭，避免各帳號寫出雷同的東西 */
-export interface GenOpts { topic?: string; account?: Account | null; rewriteOf?: string[]; pattern?: PatternKey; autoPublish?: boolean; fix?: string[]; variant?: 'v2' | 'v3'; recent?: string[]; angle?: string }
+export interface GenOpts { topic?: string; account?: Account | null; rewriteOf?: string[]; pattern?: PatternKey; autoPublish?: boolean; fix?: string[]; variant?: 'v2' | 'v3' | 'v4'; recent?: string[]; angle?: string; learnings?: string[] }
 
 /** 底層 Prompt 版本：寫進 ai_generations.prompt_version（格式 v2:套路代號），方便日後比較哪個套路成效好 */
-export const PROMPT_VERSION = 'v3';
+export const PROMPT_VERSION = 'v4';
 /** 正式環境用哪一版（回測通過才切換）；回測時用 GenOpts.variant 指定 */
-export const ACTIVE_PROMPT: 'v2' | 'v3' = 'v3'; // 2026-11-19 回測：觸及預測分數 v2 57～58 → v3 70～81，開頭雷同度 0.1 → 0.0
+// 2026-11-19 回測：觸及預測分數 v2 57～58 → v3 70～81，開頭雷同度 0.1 → 0.0
+// 2026-11-30 v4：ANFLOW 實際數據顯示 v3 開頭變成場景鋪陳（平均曝光 7.9 vs ChatGPT 13.7），且出現「，。」→ 第一行要有張力、串縮短、修標點
+export const ACTIVE_PROMPT: 'v2' | 'v3' | 'v4' = 'v4';
 
 /** 開頭不能直接套用的套話：模板只當骨架，照抄會讓每個帳號看起來一樣，也是演算法判定低品質的訊號 */
 export const STOCK_OPENERS = ['其實只在乎三件事', '只在乎三件事', '醒醒吧', '這不是你能力的問題', '別再被假', '像在「乞討」', '像在乞討', '別傻了', '你以為只要'];
@@ -32,11 +36,17 @@ export const OPENING_ANGLES = [
   '從一段對話切入', '從一個時間點的倒數切入', '從一個職業或身分的日常切入', '從讀者會想留言反駁的一句話切入',
 ];
 
+/** v4：第一行不能是慢慢鋪陳的場景（v3 實測變成「每到＿＿的＿＿裡，總坐著＿＿」，曝光最差） */
+export const SLOW_OPENER = /^(每到|每當|每次到|每年|在[^，。？！]{1,14}裡|[^，。？！]{0,10}(午後|傍晚|深夜|清晨|下午|晚上)[^，。？！]{0,6}[，,])/u;
+
 /** v3：比對自家帳號與高觸及帳號（SnakeSponsor）後加上的「觸及規則」 */
 function reachRules(o: GenOpts, finance: boolean): string[] {
   return [
     '# 觸及規則（最高優先，Threads 演算法會先看第一則決定要不要推）',
-    '・第一則一定要有「具體錨點」：一個看得見的人、場景、時間點或金額（人物身分、地點、時刻、物品、金額擇一兩個）。不要用抽象概念開頭（例如「資金安排」「品牌經營」「短影音策略」）。',
+    o.variant === 'v4'
+      ? '・第一則的第一行就要有張力，從這四種挑一種：衝突（「新進同事的薪水竟然比你還高」）、讀者想回答的反問（「到底要修，還是乾脆換車？」）、反常識的結論、具體金額。場景、時間、地點只能放在第二行以後當佐證。'
+      : '・第一則一定要有「具體錨點」：一個看得見的人、場景、時間點或金額（人物身分、地點、時刻、物品、金額擇一兩個）。不要用抽象概念開頭（例如「資金安排」「品牌經營」「短影音策略」）。',
+    o.variant === 'v4' ? '・第一行禁止用慢慢鋪陳的句型：「每到＿＿」「每當＿＿」「在＿＿裡，」「＿＿的午後／傍晚／深夜／下午，」。讀者在動態牆上只看得到第一行，沒有張力就直接滑走。' : '',
     '・場景要自己想、而且每篇不同：不要用「手機跳出通知」「一張帳單擺在桌上」「週五晚上的咖啡廳」這種大家都用過的開場，也不要跟下面列出的最近開頭用同一個場景。',
     `・這篇的開頭切入角度：${o.angle ?? OPENING_ANGLES[0]}。`,
     '・優先從讀者這陣子正在關注、大家都知道的事切入（節日、發薪日、購物節、新手機、熱門遊戲、演唱會、季節、社群上正在吵的話題），再轉到你的觀點；只用大家都知道的事實，不要編造新聞細節。',
@@ -45,6 +55,7 @@ function reachRules(o: GenOpts, finance: boolean): string[] {
     '・第一則要能單獨被看懂、讓人想點開看下一則；不要只丟一個口號。',
     '・最後一則（系統會在它後面加 CTA）要先放一行讀者可以直接回答的問句，結尾用「？」，例如二選一或「你遇過嗎？」，讓人想留言；留言比按讚更能換到推薦。',
     finance ? `・本品牌是金融相關：第一則與第二則不要出現這些字：${SENSITIVE_HOOK.join('、')}；改講生活裡跟錢有關的處境（月底、帳單、家人、工作、夢想），服務留到最後一則再輕帶。` : '',
+    o.learnings?.length ? `・這個品牌最近的成效數據歸納出的寫法（系統每晚依實際曝光更新，優先照做）：\n${o.learnings.map((h) => `  ・${h}`).join('\n')}` : '',
     o.recent?.length ? `・同品牌各帳號最近已經發過或排好的開頭如下，這篇的題材、切角和開頭都不能跟它們相似：\n${o.recent.map((h) => `  ・${h}`).join('\n')}` : '',
     '',
   ];
@@ -74,14 +85,22 @@ export function pickPattern(hasFacts: boolean, last?: string | null, rnd = Math.
   return ok[Math.floor(rnd() * ok.length) % ok.length];
 }
 
+/** 串文則數：v4 縮短到 3～5 則（實測 4 則的曝光比 6～7 則好，新帳號讀者不會點到第 5 則以後） */
+export function threadRange(s: Pick<Settings, 'thread_min' | 'thread_max'>, v4: boolean): { min: number; max: number } {
+  let min = Math.max(1, s.thread_min ?? 4), max = Math.max(min, s.thread_max ?? 7);
+  if (v4 && max > 1) { max = Math.min(max, 5); min = Math.min(min, 3, max); }
+  return { min, max };
+}
+
 /** 只用品牌公開資料與企業提供的數據；不得放入任何顧客資料。 */
 export function buildPrompt(brand: Brand, s: Settings, o: GenOpts = {}): string {
   const e = effective(o.account ?? null, s);
   const regulated = REGULATED_INDUSTRIES.includes(brand.industry);
-  const min = Math.max(1, s.thread_min ?? 4), max = Math.max(min, s.thread_max ?? 7);
+  const v4 = (o.variant ?? ACTIVE_PROMPT) === 'v4';
+  const { min, max } = threadRange(s, v4);
   const facts = s.fact_bank?.trim() || '';
   const pat = o.pattern ? PATTERNS[o.pattern] : null;
-  const v3 = (o.variant ?? ACTIVE_PROMPT) === 'v3';
+  const v3 = (o.variant ?? ACTIVE_PROMPT) !== 'v2'; // v3 的規則 v4 都沿用
   const finance = regulated || /借|貸|資金|理財|財務|金融|錢/.test(`${brand.industry}${brand.description}${s.services}`);
   const lines = [
     '# 角色',
@@ -110,7 +129,8 @@ export function buildPrompt(brand: Brand, s: Settings, o: GenOpts = {}): string 
     '',
     '# 排版規則（手機上要整齊，務必遵守）',
     '# 斷行嚴格規則（違反就整串重寫）',
-    '・只能在標點符號後面換行：每一行的最後一個字必須是標點（，。？！：；…）或 emoji。',
+    '・只能在標點符號後面換行：換行的位置就是句子原本的標點（逗號、句號、問號…）或 emoji。',
+    '・一個位置只放一個標點：不要寫成「，。」「？，」「！。」，也不要在行首放「、」「，」。',
     '・絕對不能在一句話中間換行（不准斷句）。錯誤示範：「很多人以為只要」換行「努力就會成功」。正確：「很多人以為，只要努力就會成功。」',
     `・每一行 ${LINE_MIN}～${LINE_MAX} 個字（含標點）：最少 ${LINE_MIN} 字、最多 ${LINE_MAX} 字；不要三五個字就換行，短句用逗號接在同一行。`,
     `・一句話超過 ${LINE_MAX} 個字時，把句子改短，或在句中的逗號處換行；寧可整句放在同一行，也不能從句子中間切開。`,
@@ -145,7 +165,8 @@ export function buildPrompt(brand: Brand, s: Settings, o: GenOpts = {}): string 
     o.rewriteOf ? `\n# 改寫\n請改寫以下串文：保留核心觀點，但鉤子、切角、用字與例子要完全不同，符合上述人設，避免與原文雷同。\n原文：\n${o.rewriteOf.map((p, i) => `(${i + 1}) ${p}`).join('\n')}` : '',
     '',
     '# 輸出',
-    v3 ? '・另外給這串一個 Threads 主題標籤 topic_tag：2～12 個字，是目標讀者會追蹤或搜尋的興趣社群，而且要跟本品牌的服務直接相關（開頭用時事切入也一樣，標籤要回到品牌領域，例如「小資理財」「短影音剪輯」「房仲經營」），不要用品牌名稱，不含 #、句點與 &。'
+    v4 ? '・另外給這串一個 Threads 主題標籤 topic_tag：2～8 個字，是一個「具體」的興趣社群，例如「機車維修」「職場薪資」「租屋族」「新手爸媽」「短影音剪輯」；不要用「理財」「生活」「小資」這種大類（新帳號在大池子裡搶不到曝光），不要用品牌名稱，不含 #、句點與 &。'
+    : v3 ? '・另外給這串一個 Threads 主題標籤 topic_tag：2～12 個字，是目標讀者會追蹤或搜尋的興趣社群，而且要跟本品牌的服務直接相關（開頭用時事切入也一樣，標籤要回到品牌領域，例如「小資理財」「短影音剪輯」「房仲經營」），不要用品牌名稱，不含 #、句點與 &。'
       : '・另外給這串一個 Threads 主題標籤 topic_tag：2～12 個字、跟這串的主題直接相關、讀者會搜尋的詞（例如「短影音剪輯」「房仲經營」），不含 #、句點與 &。',
     '只輸出 JSON：{"parts":["第1則內文","第2則內文", ...],"topic_tag":"主題標籤"}，不要輸出套路說明、備選鉤子或其他文字。',
   ];
@@ -164,9 +185,20 @@ export const LINE_MIN = 15;
 /** 整理排版：去掉行首尾空白、行尾逗號、當分隔線用的「-」，多個空行合成一個 */
 export function tidyPart(s: string): string {
   const lines = s.replace(/\r/g, '').split('\n')
-    .map((l) => l.trim())
+    .map((l) => cleanPunct(l.trim()))
     .map((l) => (/^[-—–_─]{1,5}$/.test(l) ? '' : l));
   return mergeShortLines(lines).flatMap(wrapAtPunct).join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/**
+ * 標點清理：AI 有時會在標點後再補一個（「，。」「？，。」）、行首放「、」，或在行尾塞一串 emoji（「👉💬🧠」）。
+ * 一個位置只留第一個標點（刪節號「…」不動）；行首的頓號、逗號、句號刪掉；行尾連續 3 個以上 emoji 只留第一個。
+ */
+export function cleanPunct(line: string): string {
+  return line
+    .replace(/([，。？！；：、,.?!;:])[，。、,.；;]+/g, '$1')
+    .replace(/^[、，。,.]+\s*/, '')
+    .replace(/((?:\p{Extended_Pictographic}\uFE0F?)(?:\s*\p{Extended_Pictographic}\uFE0F?){2,})$/u, (m) => m.match(/\p{Extended_Pictographic}\uFE0F?/u)![0]);
 }
 
 /**
@@ -243,7 +275,7 @@ export function appendCta(parts: string[], cta: string, url: string): string[] {
 async function checkQuota(env: Env, brand: Brand, s: Settings, now: Date): Promise<void> {
   const dayStart = zonedToUtc(localDate(now, brand.timezone), '00:00', brand.timezone).toISOString();
   // 只算成功的生成：Gemini 忙碌時的失敗呼叫不花 token，也不該吃掉當天額度
-  const day = await env.DB.prepare(`SELECT COUNT(*) c FROM ai_generations WHERE brand_id=? AND created_at>=? AND status='ok'`).bind(brand.id, dayStart).first<{ c: number }>();
+  const day = await env.DB.prepare(`SELECT COUNT(*) c FROM ai_generations WHERE brand_id=? AND created_at>=? AND status='ok' AND prompt_version<>'learn'`).bind(brand.id, dayStart).first<{ c: number }>();
   if ((day?.c ?? 0) >= s.daily_gen_limit) throw new QuotaError('每日生成次數已達上限');
   const monthStart = `${localDate(now, brand.timezone).slice(0, 7)}-01T00:00:00.000Z`;
   const tok = await env.DB.prepare('SELECT COALESCE(SUM(input_tokens+output_tokens),0) t FROM ai_generations WHERE brand_id=? AND created_at>=?').bind(brand.id, monthStart).first<{ t: number }>();
@@ -289,11 +321,12 @@ export async function generateThread(env: Env, o: GenOpts = {}, now = new Date()
   const variant = o.variant ?? ACTIVE_PROMPT;
   const last = await env.DB.prepare(`SELECT prompt_version v FROM ai_generations WHERE brand_id=? AND prompt_version LIKE 'v_:%' ORDER BY id DESC LIMIT 1`).bind(brand.id).first<{ v: string }>();
   // v3：同品牌各帳號最近的開頭一起給 AI，避免幾個帳號同時寫出雷同的貼文
-  if (variant === 'v3' && !o.recent) {
-    const rows = (await env.DB.prepare(`SELECT content FROM posts WHERE brand_id=? AND content IS NOT NULL AND status IN ('published','scheduled','draft','publishing') ORDER BY id DESC LIMIT 15`).bind(brand.id).all<{ content: string }>()).results;
+  if (variant !== 'v2' && !o.recent) {
+    const rows = (await env.DB.prepare(`SELECT content FROM posts WHERE brand_id=? AND content IS NOT NULL AND status IN ('published','scheduled','draft','publishing') ORDER BY id DESC LIMIT ?`).bind(brand.id, variant === 'v4' ? 30 : 15).all<{ content: string }>()).results;
     o = { ...o, recent: rows.map((r) => String(r.content).split('\n').filter(Boolean).slice(0, 2).join(' ').slice(0, 50)) };
   }
   const pattern = o.pattern ?? pickPattern(!!s.fact_bank?.trim(), last?.v?.split(':')[1]);
+  if (variant === 'v4' && !o.learnings) o = { ...o, learnings: await getLearnings(env, brand.id) };
   o = { ...o, pattern, variant, angle: o.angle ?? OPENING_ANGLES[Math.floor(Math.random() * OPENING_ANGLES.length)] };
   const model = env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
   const started = Date.now();
@@ -302,7 +335,7 @@ export async function generateThread(env: Env, o: GenOpts = {}, now = new Date()
     (await env.DB.prepare(
       `INSERT INTO ai_generations(brand_id,provider,model,prompt_version,input_tokens,output_tokens,status,result,error_message,duration_ms,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
     ).bind(brand.id, 'gemini', usedModel, `${variant}:${pattern}`, inT, outT, status, text, err, Date.now() - started, iso(now)).run()).meta.last_row_id as number;
-  const max = Math.max(1, s.thread_max ?? 7), min = Math.min(max, Math.max(1, s.thread_min ?? 4));
+  const { min, max } = threadRange(s, variant === 'v4');
   const call = (m: string) => geminiFetch(env)(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY },
@@ -330,6 +363,14 @@ export async function generateThread(env: Env, o: GenOpts = {}, now = new Date()
     const e = effective(o.account ?? null, s);
     const parts = appendCta(parseParts(raw).map(tidyPart).filter(Boolean).slice(0, max), e.cta, postLink(s));
     const id = await record('ok', JSON.stringify(parts), null, data?.usageMetadata?.promptTokenCount ?? 0, data?.usageMetadata?.candidatesTokenCount ?? 0);
+    // v4：開頭是慢鋪陳，或跟同品牌最近的開頭太像（含其他帳號）→ 帶著原因重寫一次
+    if (variant === 'v4' && !o.fix?.length) {
+      // 只比第一行（最後一則會被系統加上 CTA 與連結，不能拿來比）
+      const head = parseParts(raw).map(tidyPart).filter(Boolean)[0]?.split('\n').find(Boolean) ?? '';
+      const why = SLOW_OPENER.test(parts[0].trim()) ? '第一行是慢慢鋪陳的場景，沒有張力：第一行改成衝突、反問、反常識結論或具體金額'
+        : o.recent?.some((r) => similarity(head, r) >= 0.5) ? `開頭跟同品牌最近的貼文太像（${o.recent.find((r) => similarity(head, r) >= 0.5)}）：換一個完全不同的題材與開頭` : '';
+      if (why) return generateThread(env, { ...o, fix: [why] }, now);
+    }
     return { generationId: id, parts, tag: parseTag(raw), issues: checkParts(parts, { industry: brand.industry, bannedWords: jsonArr(s.banned_words) }) };
   } catch (e) {
     await record('failed', null, String((e as Error).message).slice(0, 300));

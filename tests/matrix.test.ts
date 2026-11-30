@@ -30,7 +30,7 @@ describe('thread generation', () => {
   it('prompt encodes the viral template, hook/CTA structure, persona and fact-bank rule', () => {
     const p = buildPrompt({ id: 'b', name: 'VUCA', industry: 'general', description: 'd', timezone: 'Asia/Taipei' },
       { style_preset: '爭議化、數據化、具體化', thread_min: 4, thread_max: 7, fact_bank: '贊助平均 3 萬（2025 調查）', content_tone: 't', content_topics: '[]', banned_words: '[]', services: '', audience: '' } as any,
-      { account: { persona: '毒舌行銷顧問' } as any, topic: '活動贊助' });
+      { account: { persona: '毒舌行銷顧問' } as any, topic: '活動贊助', variant: 'v3' });
     for (const k of ['爭議化、數據化、具體化', '4 到 7 則', '第 1 則是鉤子', '最後一則', '毒舌行銷顧問', '贊助平均 3 萬', '【待補數據', '活動贊助']) expect(p).toContain(k);
   });
 
@@ -45,7 +45,7 @@ describe('thread generation', () => {
 
   it('v2 prompt carries the chosen pattern, the 觀點拆解 rules and the no-fabrication rules', () => {
     const p = buildPrompt({ id: 'b', name: '異構資本', industry: 'general', description: 'd', timezone: 'Asia/Taipei' },
-      { style_preset: '爭議化', thread_min: 5, thread_max: 8, fact_bank: '', content_tone: 't', content_topics: '[]', banned_words: '[]', services: '', audience: '' } as any, { pattern: 'F' });
+      { style_preset: '爭議化', thread_min: 5, thread_max: 8, fact_bank: '', content_tone: 't', content_topics: '[]', banned_words: '[]', services: '', audience: '' } as any, { pattern: 'F', variant: 'v2' });
     for (const k of ['觀點拆解', '打臉迷思', '5 到 8 則', '懸念切割', '翻轉歸因', '不加 hashtag', '只能來自「可引用數據」', '「👇」', '只輸出 JSON']) expect(p).toContain(k);
     expect(p).not.toMatch(/\n{3,}/);
   });

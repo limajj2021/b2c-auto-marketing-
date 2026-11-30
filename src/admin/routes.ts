@@ -227,6 +227,8 @@ add('GET', '/dashboard', 'admin', async ({ env, brandId }) => {
     auto_post_enabled: !!s.auto_post_enabled,
     auto_fresh_enabled: !!s.auto_fresh_enabled,
     overdue_publish: !!s.overdue_publish,
+    nightly_learn: !!s.nightly_learn,
+    learnings: await env.DB.prepare('SELECT notes,stats,updated_at FROM brand_learnings WHERE brand_id=?').bind(brandId).first<any>().then((r) => r ? { notes: JSON.parse(r.notes || '[]'), stats: JSON.parse(r.stats || '{}'), updated_at: r.updated_at } : null).catch(() => null),
     line_auto_reply_enabled: !!s.line_auto_reply_enabled,
     gen_today: await n('SELECT COUNT(*) c FROM ai_generations WHERE brand_id=? AND created_at>=?', brandId, dayStart),
     gen_limit: s.daily_gen_limit,
@@ -241,6 +243,7 @@ add('POST', '/pause', 'admin', async ({ env, req, actor, brandId }) => {
   const sets: string[] = []; const vals: unknown[] = [];
   if (typeof b.auto_post_enabled === 'boolean') { sets.push('auto_post_enabled=?'); vals.push(b.auto_post_enabled ? 1 : 0); }
   if (typeof b.auto_fresh_enabled === 'boolean') { sets.push('auto_fresh_enabled=?'); vals.push(b.auto_fresh_enabled ? 1 : 0); }
+  if (typeof b.nightly_learn === 'boolean') { sets.push('nightly_learn=?'); vals.push(b.nightly_learn ? 1 : 0); }
   if (typeof b.overdue_publish === 'boolean') { sets.push('overdue_publish=?'); vals.push(b.overdue_publish ? 1 : 0); }
   if (typeof b.line_auto_reply_enabled === 'boolean') { sets.push('line_auto_reply_enabled=?'); vals.push(b.line_auto_reply_enabled ? 1 : 0); }
   if (!sets.length) return err(400, 'nothing to update');

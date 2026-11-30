@@ -72,6 +72,7 @@ export interface Settings {
   auto_post_enabled: number;
   auto_fresh_enabled: number;
   overdue_publish: number;
+  nightly_learn: number;
   line_auto_reply_enabled: number;
   daily_gen_limit: number;
   monthly_token_limit: number;

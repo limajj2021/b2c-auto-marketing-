@@ -1,0 +1,118 @@
+// 每晚自動優化：當地時間凌晨（避開 00:00 尖峰），每個品牌用一次 AI 呼叫，
+// 比較最近兩週「曝光最好」與「最差」的貼文，歸納 3～5 條具體寫法，存進 brand_learnings；
+// 隔天 generateThread（v4）會把它放進 prompt。資料不夠（少於 6 篇有數據）就不跑。
+import { BudgetError, canAfford, geminiFetch } from '../budget';
+import { getBrand, getSettings } from '../db';
+import { logEvent } from '../log';
+import type { Env } from '../types';
+import { iso, localDate, zonedToUtc } from '../util/time';
+import { TransientGenError, callWithFallback, geminiError } from './gemini';
+
+const RUN_FROM = '02:30';
+const RUN_UNTIL = '06:30';
+const MIN_POSTS = 6;
+const jitterMin = (brandId: string) => [...brandId].reduce((h, c) => (h * 33 + c.charCodeAt(0)) >>> 0, 5) % 60;
+
+export interface LearnPost { id: number; account: string; head: string; tag: string | null; parts: number; views: number; likes: number; replies: number; clicks: number }
+
+/** 讀最近 2～16 天已發布、有成效數據的貼文（太新的數字還沒穩定） */
+export async function learnSample(env: Env, brandId: string, now: Date): Promise<LearnPost[]> {
+  const rows = (await env.DB.prepare(
+    `SELECT p.id,COALESCE(a.username,'') account,p.content,p.parts,p.topic_tag tag,m.views,m.likes,
+            MAX(0,COALESCE(m.replies,0)-(COALESCE(json_array_length(p.parts),1)-1)) replies,
+            (SELECT COALESCE(SUM(l.clicks),0) FROM post_links l WHERE l.brand_id=p.brand_id AND l.post_id=p.id) clicks
+       FROM posts p JOIN post_metrics m ON m.post_id=p.id LEFT JOIN threads_accounts a ON a.id=p.account_id
+      WHERE p.brand_id=? AND p.status='published' AND p.published_at BETWEEN ? AND ?
+      ORDER BY p.published_at DESC LIMIT 80`,
+  ).bind(brandId, new Date(now.getTime() - 16 * 86400000).toISOString(), new Date(now.getTime() - 36 * 3600000).toISOString()).all<any>()).results;
+  return rows.map((r) => ({
+    id: r.id, account: r.account, tag: r.tag, views: r.views ?? 0, likes: r.likes ?? 0, replies: r.replies ?? 0, clicks: r.clicks ?? 0,
+    parts: (() => { try { return JSON.parse(r.parts ?? '[]').length || 1; } catch { return 1; } })(),
+    head: String(r.content ?? '').split('\n').filter(Boolean).slice(0, 2).join(' ').slice(0, 60),
+  }));
+}
+
+/** 不用 AI 的統計：則數長短、主題標籤的平均曝光 */
+export function learnStats(posts: LearnPost[]) {
+  const avg = (xs: LearnPost[]) => (xs.length ? Math.round((xs.reduce((n, p) => n + p.views, 0) / xs.length) * 10) / 10 : null);
+  const byTag = new Map<string, LearnPost[]>();
+  for (const p of posts) if (p.tag) byTag.set(p.tag, [...(byTag.get(p.tag) ?? []), p]);
+  return {
+    posts: posts.length, avg_views: avg(posts),
+    short_avg: avg(posts.filter((p) => p.parts <= 4)), long_avg: avg(posts.filter((p) => p.parts > 4)),
+    tags: [...byTag].map(([tag, xs]) => ({ tag, n: xs.length, avg: avg(xs) })).sort((a, b) => (b.avg ?? 0) - (a.avg ?? 0)).slice(0, 8),
+  };
+}
+
+export function learnPrompt(brandName: string, posts: LearnPost[], stats: ReturnType<typeof learnStats>, prev: string[]): string {
+  const sorted = [...posts].sort((a, b) => b.views + b.replies * 20 + b.clicks * 10 - (a.views + a.replies * 20 + a.clicks * 10));
+  const line = (p: LearnPost) => `・曝光 ${p.views}／讚 ${p.likes}／回覆 ${p.replies}／點擊 ${p.clicks}｜${p.parts} 則｜#${p.tag ?? '無'}｜@${p.account}｜開頭：${p.head}`;
+  return `你是 Threads 成長分析師。以下是「${brandName}」最近兩週已發布貼文的真實成效（同一批帳號、同一段時間）。
+
+# 表現最好的
+${sorted.slice(0, 6).map(line).join('\n')}
+
+# 表現最差的
+${sorted.slice(-6).reverse().map(line).join('\n')}
+
+# 統計
+共 ${stats.posts} 篇，平均曝光 ${stats.avg_views}；4 則以內平均 ${stats.short_avg ?? '—'}、5 則以上平均 ${stats.long_avg ?? '—'}
+主題標籤平均曝光：${stats.tags.map((t) => `#${t.tag}(${t.n}篇,${t.avg})`).join('、') || '無'}
+${prev.length ? `\n# 上一次的建議（數據不支持就推翻，有效就保留）\n${prev.map((x) => `・${x}`).join('\n')}\n` : ''}
+請比較好與差的差別，歸納 3～5 條「下一篇該怎麼寫」的具體做法，每條一句、40 字內：
+1. 只根據上面的數據，不要引用外部研究或編造數字；樣本少的就說「傾向」。
+2. 要具體到能直接照做（第一行怎麼寫、題材往哪個方向、幾則、用什麼標籤），不要空泛的「要有價值」。
+3. 不要建議誇大、保證或任何違規說法。
+只輸出 JSON：{"notes":["…","…"]}`;
+}
+
+export async function getLearnings(env: Env, brandId: string): Promise<string[]> {
+  const r = await env.DB.prepare('SELECT notes FROM brand_learnings WHERE brand_id=?').bind(brandId).first<{ notes: string }>().catch(() => null);
+  try { const a = JSON.parse(r?.notes ?? '[]'); return Array.isArray(a) ? a.map(String).slice(0, 5) : []; } catch { return []; }
+}
+
+/** cron 每輪呼叫；只在當地凌晨的時間窗、每天一次才真的跑 */
+export async function nightlyLearn(env: Env, now: Date): Promise<'skipped' | 'no_data' | 'done' | 'busy' | 'failed'> {
+  const brand = await getBrand(env);
+  const s = await getSettings(env, brand.id);
+  if (!s.nightly_learn || !env.GEMINI_API_KEY) return 'skipped';
+  const today = localDate(now, brand.timezone);
+  const from = zonedToUtc(today, RUN_FROM, brand.timezone).getTime() + jitterMin(brand.id) * 60000;
+  if (now.getTime() < from || now.getTime() > zonedToUtc(today, RUN_UNTIL, brand.timezone).getTime()) return 'skipped';
+  const row = await env.DB.prepare('SELECT notes,run_day FROM brand_learnings WHERE brand_id=?').bind(brand.id).first<{ notes: string; run_day: string | null }>();
+  if (row?.run_day === today) return 'skipped';
+  const markRan = (notes: string, stats: unknown) => env.DB.prepare(
+    `INSERT INTO brand_learnings(brand_id,notes,stats,run_day,updated_at) VALUES(?,?,?,?,?)
+     ON CONFLICT(brand_id) DO UPDATE SET notes=excluded.notes,stats=excluded.stats,run_day=excluded.run_day,updated_at=excluded.updated_at`,
+  ).bind(brand.id, notes, JSON.stringify(stats), today, iso(now)).run();
+  const posts = await learnSample(env, brand.id, now);
+  const stats = learnStats(posts);
+  if (posts.length < MIN_POSTS) { await markRan(row?.notes ?? '[]', { ...stats, skipped: '數據不足' }); return 'no_data'; }
+  if (!canAfford(env, 6)) return 'skipped';
+  const prev = await getLearnings(env, brand.id);
+  const model = env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+  const started = Date.now();
+  try {
+    const body = JSON.stringify({ contents: [{ role: 'user', parts: [{ text: learnPrompt(brand.name, posts, stats, prev) }] }], generationConfig: { temperature: 0.3, maxOutputTokens: 600, responseMimeType: 'application/json' } });
+    const { res, model: used } = await callWithFallback(env, model, (m) => geminiFetch(env)(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY }, body,
+    }));
+    if (!res.ok) throw await geminiError(res);
+    const data: any = await res.json();
+    const raw: string = data?.candidates?.[0]?.content?.parts?.map((p: any) => p.text ?? '').join('') ?? '';
+    const notes = (JSON.parse(raw.replace(/^```(?:json)?|```$/g, '').trim())?.notes ?? []).map((x: unknown) => String(x).trim().slice(0, 80)).filter(Boolean).slice(0, 5);
+    if (!notes.length) throw new Error('AI 沒有給出建議');
+    await env.DB.prepare(`INSERT INTO ai_generations(brand_id,provider,model,prompt_version,input_tokens,output_tokens,status,result,duration_ms,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)`)
+      .bind(brand.id, 'gemini', used, 'learn', data?.usageMetadata?.promptTokenCount ?? 0, data?.usageMetadata?.candidatesTokenCount ?? 0, 'ok', JSON.stringify(notes), Date.now() - started, iso(now)).run();
+    await markRan(JSON.stringify(notes), stats);
+    await logEvent(env, brand.id, 'info', 'nightly_learn', `每晚自動優化：依最近 ${stats.posts} 篇的成效更新了 ${notes.length} 條寫法`, { notes, stats });
+    return 'done';
+  } catch (e) {
+    if (e instanceof BudgetError) throw e;
+    if (e instanceof TransientGenError) return 'busy'; // 不記今天已跑，時間窗內下一輪再試
+    await markRan(row?.notes ?? '[]', { ...stats, error: String((e as Error).message).slice(0, 120) }); // 保留舊建議，明天再試
+    await logEvent(env, brand.id, 'warn', 'nightly_learn', `每晚自動優化這次沒有成功，保留原本的建議：${(e as Error).message}`);
+    return 'failed';
+  }
+}
+
