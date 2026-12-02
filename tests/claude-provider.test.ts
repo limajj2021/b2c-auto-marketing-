@@ -94,3 +94,16 @@ describe('v5 voice prompt', () => {
     expect(SIMPLIFIED.test('其實不是靠运气')).toBe(true); expect(SIMPLIFIED.test('其實不是靠運氣，後來發現')).toBe(false);
   });
 });
+
+describe('v5 fixes from batch 4', () => {
+  it('collapses double spacing, measures long lines, and can hide brand claims', async () => {
+    const { tidyPart, longLineRatio, buildPrompt } = await import('../src/ai/gemini');
+    expect(tidyPart('你還在拿辛苦去敲門嗎？\n\n別傻了。\n\n很多人以為是企劃書不夠精美，\n\n但真相是⋯')).not.toMatch(/\n\n/);
+    expect(tidyPart('第一段的第一行，\n第一段第二行。\n\n第二段。')).toMatch(/\n\n/); // 正常的段落空行保留
+    expect(longLineRatio(['有些人的「提案」卻像在談一場正式的「商業合作」？\n短行，'])).toBe(0.5);
+    const s: any = { style_preset: '', thread_min: 4, thread_max: 7, fact_bank: '自述：200 萬', content_tone: 't', content_topics: '[]', banned_words: '[]', services: '', audience: '' };
+    const b = { id: 'b', name: 'X', industry: 'general', description: 'd', timezone: 'Asia/Taipei' } as any;
+    expect(buildPrompt(b, s, { variant: 'v4', voice: 'v', brag: false })).not.toContain('自述：200 萬');
+    expect(buildPrompt(b, s, { variant: 'v4', voice: 'v', brag: true })).toContain('自述：200 萬');
+  });
+});

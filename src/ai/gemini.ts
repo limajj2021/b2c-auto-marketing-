@@ -18,7 +18,7 @@ export class QuotaError extends Error {}
 export interface GenResult { generationId: number; parts: string[]; issues: string[]; /** AI 為這篇挑的主題標籤 */ tag: string }
 /** autoPublish：全自動發文，寫完沒人會改，所以不能留空格給人補；fix：上一版沒過檢查的原因，這次要避開 */
 /** variant：底層 Prompt 版本（回測時可指定 v2／v3）；recent：同品牌最近發過或排好的開頭，避免各帳號寫出雷同的東西 */
-export interface GenOpts { topic?: string; account?: Account | null; rewriteOf?: string[]; pattern?: PatternKey; autoPublish?: boolean; fix?: string[]; variant?: 'v2' | 'v3' | 'v4'; recent?: string[]; angle?: string; learnings?: string[]; voice?: string }
+export interface GenOpts { topic?: string; account?: Account | null; rewriteOf?: string[]; pattern?: PatternKey; autoPublish?: boolean; fix?: string[]; variant?: 'v2' | 'v3' | 'v4'; recent?: string[]; angle?: string; learnings?: string[]; voice?: string; /** v5：這篇可不可以提自家實績數字（約三篇一次，避免行銷感太重） */ brag?: boolean }
 
 /** 底層 Prompt 版本：寫進 ai_generations.prompt_version（格式 v2:套路代號），方便日後比較哪個套路成效好 */
 export const PROMPT_VERSION = 'v4';
@@ -109,6 +109,12 @@ export function partPlan(flow: string, n: number): string[] {
   return plan;
 }
 
+/** 超過 22 字（給一點寬容）的行所佔比例；網址行不算 */
+export function longLineRatio(parts: string[]): number {
+  const lines = parts.join('\n').split('\n').map((l) => l.trim()).filter((l) => l && !/https?:\/\//.test(l));
+  return lines.length ? lines.filter((l) => [...l].length > 22).length / lines.length : 0;
+}
+
 /** 簡體字（只列沒有歧義、繁體不會用到的字） */
 export const SIMPLIFIED = /[们这个为运两说会时对现经样实题让还过网问间关开动产业务员东书买卖钱银写级认识请读谁谈质资进远选预头体广电话从众优价办场赞]/;
 
@@ -130,20 +136,20 @@ export function buildVoicePrompt(brand: Brand, s: Settings, o: GenOpts): string 
     `服務：${s.services}`,
     `讀者：${s.audience}`,
     o.topic ? `這次的主題（一定要圍繞它）：${o.topic}` : `可選主題：${e.topics.join('、') || '品牌服務相關'}（挑一個跟最近的貼文不同的）`,
-    facts ? `可以引用的事實（只有這些，不可另外編數字或案例）：\n${facts}` : '沒有可引用的數字：不要寫任何統計、比例或研究，需要時用「假設」「例如」的情境。',
+    facts && o.brag !== false ? `可以引用的事實（只有這些，不可另外編數字或案例）：\n${facts}` : `${facts ? '這篇不要寫任何自家實績數字（累計金額、名單家數之類），用觀點和情境說服。' : ''}不要寫任何統計、比例或研究，需要數字時用「假設」「例如」的情境。`,
     '',
     '# 品牌寫作風格（最重要。只學語氣、節奏和寫法，不可照抄任何句子或案例）',
     o.voice!,
     '',
     `# 這篇的寫法：「${pat.name}」，每一則要寫的內容`,
     ...plan.map((x, i) => `第 ${i + 1} 則：${x}`),
-    `（「＿＿」換成這次主題的具體內容。這篇的開頭角度：${o.angle ?? OPENING_ANGLES[0]}）`,
+    `（大綱只是方向：「＿＿」換成這次主題的具體內容，「」裡的句子是示意，一律換成自己的話，不要照抄。這篇的開頭角度：${o.angle ?? OPENING_ANGLES[0]}）`,
     '',
     '# 必守規則',
     `1. 剛好寫 ${max} 則：第 1 則 2～4 行，只丟問題或衝突、不給答案；其他每則 3～8 行、只講一個重點。`,
     '2. 排版：每行 15～18 個字，只在標點或 emoji 後面換行，絕不在一句話中間換行；一個位置只放一個標點（不要「，。」）；段落之間空一行，不用「-」分隔。',
     '3. 自然、像真人講話：「不是＿＿，而是＿＿」整串最多一次；不要「結果？」「答案很簡單：」這種自問自答；挑釁詞（別傻了、醒醒吧、錯！）整串最多一個。',
-    '4. 一律繁體中文，不加 hashtag，不寫網址或 LINE ID（系統會自動附上）。',
+    '4. 一律繁體中文，不加 hashtag，不寫網址或 LINE ID，邀請句也不要說連結在哪（主頁、留言區），系統會自動附上連結。',
     // 行銷 Skills：鉤子、AI 語感、邀請已由風格指南與第 3 條涵蓋，這裡只補其他用得到的
     skillText(pickSkills('write', brand, s).filter((k) => !['hooks', 'ai_tells', 'persuasion'].includes(k))),
     o.learnings?.length ? `5. 最近成效數據歸納的寫法（優先照做）：${o.learnings.join('；')}` : null,
@@ -152,7 +158,7 @@ export function buildVoicePrompt(brand: Brand, s: Settings, o: GenOpts): string 
     o.rewriteOf ? `\n# 改寫\n保留核心觀點，鉤子、切角、用字、例子都要不同。原文：\n${o.rewriteOf.map((p, i) => `(${i + 1}) ${p}`).join('\n')}` : null,
     '',
     '# 輸出',
-    '只輸出 JSON：{"parts":["第1則",...],"topic_tag":"主題標籤"}。topic_tag 是 2～8 個字的具體興趣社群（例如「校園活動企劃」「畢展籌備」），不用品牌名稱、不含 #。',
+    '只輸出 JSON：{"parts":["第1則",...],"topic_tag":"主題標籤"}。topic_tag 是 2～8 個字、跟這篇內容直接相關的具體興趣社群（依這篇的活動類型或痛點來取，每篇不同），不用品牌名稱、不含 #。',
   ].filter((x) => x !== null).join('\n').replace(/\n{3,}/g, '\n\n');
 }
 
@@ -254,7 +260,11 @@ export const LINE_MIN = 15;
 
 /** 整理排版：去掉行首尾空白、行尾逗號、當分隔線用的「-」，多個空行合成一個 */
 export function tidyPart(s: string): string {
-  const lines = s.replace(/\r/g, '').split('\n')
+  // 每一行之間都空一行（AI 偶爾會這樣排）：收掉空行，再依標點與字數重新整理
+  const raw = s.replace(/\r/g, '').split('\n');
+  const nonBlank = raw.filter((l) => l.trim()).length, blank = raw.length - nonBlank;
+  const src = nonBlank >= 4 && blank >= nonBlank - 1 ? raw.filter((l) => l.trim()) : raw;
+  const lines = src
     .map((l) => cleanPunct(l.trim()))
     .map((l) => (/^[-—–_─]{1,5}$/.test(l) ? '' : l));
   return mergeShortLines(lines).flatMap(wrapAtPunct).join('\n').replace(/\n{3,}/g, '\n\n').trim();
@@ -421,6 +431,7 @@ export async function generateThread(env: Env, o: GenOpts = {}, now = new Date()
   const pattern = o.pattern ?? pickPattern(!!s.fact_bank?.trim(), last?.v?.split(':')[1]);
   if (variant === 'v4' && !o.learnings) o = { ...o, learnings: await getLearnings(env, brand.id) };
   if (variant === 'v4' && o.voice === undefined) o = { ...o, voice: await getVoice(env, brand.id) };
+  if (o.voice && o.brag === undefined) o = { ...o, brag: Math.random() < 0.34 };
   o = { ...o, pattern, variant, angle: o.angle ?? OPENING_ANGLES[Math.floor(Math.random() * OPENING_ANGLES.length)] };
   const started = Date.now();
   let usedModel = '', provider = 'gemini', budget: BudgetState = 'ok';
@@ -447,6 +458,7 @@ export async function generateThread(env: Env, o: GenOpts = {}, now = new Date()
       // 只比第一行（最後一則會被系統加上 CTA 與連結，不能拿來比）
       const head = parseParts(raw).map(tidyPart).filter(Boolean)[0]?.split('\n').find(Boolean) ?? '';
       const why = SIMPLIFIED.test(parts.join('')) ? `出現簡體字（${parts.join('').match(SIMPLIFIED)![0]}）：全部改用繁體中文`
+        : o.voice && longLineRatio(parts) > 0.3 ? '太多行超過 18 個字：每行 15～18 字，長句在逗號處換行或改短'
         : SLOW_OPENER.test(parts[0].trim()) ? '第一行是慢慢鋪陳的場景，沒有張力：第一行改成衝突、反問、反常識結論或具體金額'
         : o.recent?.some((r) => similarity(head, r) >= 0.5) ? `開頭跟同品牌最近的貼文太像（${o.recent.find((r) => similarity(head, r) >= 0.5)}）：換一個完全不同的題材與開頭` : '';
       if (why) return generateThread(env, { ...o, fix: [why] }, now);
