@@ -115,8 +115,12 @@ export function longLineRatio(parts: string[]): number {
   return lines.length ? lines.filter((l) => [...l].length > 22).length / lines.length : 0;
 }
 
+const S2T: Record<string, string> = { '们': '們', '这': '這', '个': '個', '为': '為', '运': '運', '两': '兩', '说': '說', '会': '會', '时': '時', '对': '對', '现': '現', '经': '經', '样': '樣', '实': '實', '题': '題', '让': '讓', '还': '還', '过': '過', '网': '網', '问': '問', '间': '間', '关': '關', '开': '開', '动': '動', '产': '產', '业': '業', '务': '務', '员': '員', '东': '東', '书': '書', '买': '買', '卖': '賣', '钱': '錢', '银': '銀', '写': '寫', '级': '級', '认': '認', '识': '識', '请': '請', '读': '讀', '谁': '誰', '谈': '談', '质': '質', '资': '資', '进': '進', '远': '遠', '选': '選', '预': '預', '头': '頭', '广': '廣', '电': '電', '话': '話', '从': '從', '众': '眾', '优': '優', '价': '價', '办': '辦', '场': '場', '赞': '贊', '处': '處' };
+/** 把沒有歧義的常見簡體字轉成繁體（存檔前自動做，不用再請 AI 重寫） */
+export const toTrad = (t: string) => t.replace(/[们这个为运两说会时对现经样实题让还过网问间关开动产业务员东书买卖钱银写级认识请读谁谈质资进远选预头广电话从众优价办场赞处]/g, (c) => S2T[c] ?? c);
+
 /** 簡體字（只列沒有歧義、繁體不會用到的字） */
-export const SIMPLIFIED = /[们这个为运两说会时对现经样实题让还过网问间关开动产业务员东书买卖钱银写级认识请读谁谈质资进远选预头体广电话从众优价办场赞]/;
+export const SIMPLIFIED = /[们这个为运两说会时对现经样实题让还过网问间关开动产业务员东书买卖钱银写级认识请读谁谈质资进远选预头广电话从众优价办场赞处]/;
 
 /**
  * v5：有品牌風格指南的品牌用這版。依 Gemini Flash-Lite 實測：規則一多、互相矛盾，它就會漏掉結尾、拆成一行一則、亂用實績數字；
@@ -266,7 +270,7 @@ export function tidyPart(s: string): string {
   const nonBlank = raw.filter((l) => l.trim()).length, blank = raw.length - nonBlank;
   const src = nonBlank >= 4 && blank >= nonBlank - 1 ? raw.filter((l) => l.trim()) : raw;
   const lines = src
-    .map((l) => cleanPunct(l.trim()))
+    .map((l) => cleanPunct(toTrad(l.trim())))
     .map((l) => (/^[-—–_─]{1,5}$/.test(l) ? '' : l));
   return mergeShortLines(lines).flatMap(wrapAtPunct).join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }

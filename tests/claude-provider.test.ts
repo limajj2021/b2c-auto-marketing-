@@ -91,7 +91,9 @@ describe('v5 voice prompt', () => {
     for (const k of ['剛好寫 5 則', '第 1 則：', '第 5 則：', '【語氣】前輩', '舊開頭', '自述：200 萬']) expect(p).toContain(k);
     expect(p).not.toContain('新進同事'); // 不再夾帶別的品牌的例子
     expect(p.length).toBeLessThan(3000);
-    expect(SIMPLIFIED.test('其實不是靠运气')).toBe(true); expect(SIMPLIFIED.test('其實不是靠運氣，後來發現')).toBe(false);
+    expect(SIMPLIFIED.test('其實不是靠运气')).toBe(true);
+    const { tidyPart } = await import('../src/ai/gemini');
+    expect(tidyPart('你還在到处求品牌施捨經費嗎？')).toBe('你還在到處求品牌施捨經費嗎？'); expect(SIMPLIFIED.test('其實不是靠運氣，後來發現')).toBe(false);
   });
 });
 
