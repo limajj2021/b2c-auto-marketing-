@@ -245,10 +245,20 @@ export function mergeShortLines(lines: string[]): string[] {
   return out;
 }
 
-/** 則數超過上限時保留開頭與最後一則（結論與邀請都在最後，不能被切掉），中間多出來的捨棄 */
+/**
+ * 則數超過上限時：把相鄰、合起來最短的兩則併成一則，直到符合上限（內容一句都不丟，結尾的結論與邀請也保留）。
+ * 第一則是鉤子，不跟後面合併；只有上限是 1 時才全部合成一則。
+ */
 export function fitParts(parts: string[], max: number): string[] {
-  if (parts.length <= max) return parts;
-  return max <= 1 ? parts.slice(0, 1) : [...parts.slice(0, max - 1), parts[parts.length - 1]];
+  const out = [...parts];
+  if (max <= 1) return out.length ? [out.join('\n\n')] : out;
+  while (out.length > max) {
+    let best = -1, bestLen = Infinity;
+    for (let i = 1; i < out.length - 1; i++) { const l = out[i].length + out[i + 1].length; if (l < bestLen) { bestLen = l; best = i; } }
+    if (best < 0) break;
+    out.splice(best, 2, `${out[best]}\n${out[best + 1]}`);
+  }
+  return out;
 }
 
 /** 讀出模型給的主題標籤（沒有就是空字串） */

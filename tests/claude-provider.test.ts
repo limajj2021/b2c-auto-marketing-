@@ -71,8 +71,11 @@ describe('skills and brand voice', () => {
 describe('thread length cap', () => {
   it('keeps the ending when the model writes too many parts', async () => {
     const { fitParts } = await import('../src/ai/gemini');
-    expect(fitParts(['1', '2', '3', '4', '5', '6', 'CTA'], 5)).toEqual(['1', '2', '3', '4', 'CTA']);
+    const r = fitParts(['鉤子？', '短一', '短二', '比較長的一段內容在這裡', '短三', '結尾邀請👇'], 4);
+    expect(r).toHaveLength(4);
+    expect(r[0]).toBe('鉤子？'); expect(r[3]).toContain('結尾邀請');
+    expect(r.join('').replace(/\n/g, '')).toBe('鉤子？短一短二比較長的一段內容在這裡短三結尾邀請👇'.replace(/\n/g, '')); // 一句都沒丟
     expect(fitParts(['1', '2'], 5)).toEqual(['1', '2']);
-    expect(fitParts(['1', '2', '3'], 1)).toEqual(['1']);
+    expect(fitParts(['1', '2', '3'], 1)).toEqual(['1\n\n2\n\n3']);
   });
 });
