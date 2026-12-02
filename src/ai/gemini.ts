@@ -386,7 +386,7 @@ async function checkQuota(env: Env, brand: Brand, s: Settings, now: Date): Promi
 /** Gemini 暫時忙碌（503/429/5xx、連線失敗）：不是內容或設定的問題，過一陣子再試就會好，不算進失敗次數。 */
 export class TransientGenError extends Error {}
 export const FALLBACK_MODEL = 'gemini-3.5-flash';
-const BUSY = new Set([429, 500, 502, 503, 504]);
+const BUSY = new Set([429, 500, 502, 503, 504, 524]); // 524：Cloudflare 等太久（模型思考過久）
 export const isBusy = (status: number) => BUSY.has(status);
 
 /** 先用主要模型；忙碌就稍等一下改用備援模型（備援也失敗就回傳原本的忙碌結果）。連線失敗視為忙碌。 */
