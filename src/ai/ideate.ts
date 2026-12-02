@@ -1,12 +1,14 @@
 // 全自動發文的「找題材」：先讀這個帳號（與品牌）過去寫過的貼文，再請 AI 提出一個沒寫過的題材或觀點。
 // 來源：系統裡的貼文（含題材紀錄）＋ Threads 帳號上實際發過的貼文（包含不是用本系統發的）。
 // AI 提完會再用字面相似度檢查一次，太像就請它換一個。
-import { BudgetError, canAfford, geminiFetch } from '../budget';
+import { BudgetError, canAfford } from '../budget';
 import { resolveCred, type Account } from '../threads/accounts';
 import { listRecent } from '../threads/api';
 import type { Brand, Env, Settings } from '../types';
 import { iso } from '../util/time';
-import { TransientGenError, buildPrompt, callWithFallback, geminiError } from './gemini';
+import { buildPrompt } from './gemini';
+import { aiCall } from './provider';
+import { pickSkills, skillText } from './skills';
 
 export interface Idea { topic: string; angle: string }
 
@@ -56,8 +58,11 @@ ${avoid.length ? `\n這些點子跟寫過的太像，不能用：\n${avoid.map((
 2. 可以是完全沒碰過的題材；或是寫過的領域裡，一個從沒講過、甚至相反的觀點。
 3. 要在品牌的服務與受眾範圍內，讓目標受眾看了會想留言或私訊。
 4. 不要編造數字或案例。
+${skillText(pickSkills('idea', brand, s))}
 只輸出 JSON：{"topic":"題材（15 字內）","angle":"核心觀點（一句話，40 字內）"}`;
 }
+
+const IDEA_SCHEMA = { type: 'object', properties: { topic: { type: 'string' }, angle: { type: 'string' } }, required: ['topic', 'angle'], additionalProperties: false };
 
 const parseIdea = (raw: string): Idea | null => {
   try {
@@ -69,21 +74,15 @@ const parseIdea = (raw: string): Idea | null => {
 
 /** 請 AI 想一個沒寫過的題材；太像寫過的就再問一次。用量記在 ai_generations（prompt_version=idea）。 */
 export async function ideate(env: Env, brand: Brand, s: Settings, account: Account | null, history: string[], now = new Date()): Promise<Idea | null> {
-  const model = env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
   const avoid: string[] = [];
   for (let round = 0; round < 2; round++) {
     const started = Date.now();
-    const body = JSON.stringify({ contents: [{ role: 'user', parts: [{ text: ideaPrompt(brand, s, account, history, avoid) }] }], generationConfig: { temperature: 1, maxOutputTokens: 400, responseMimeType: 'application/json' } });
-    const { res, model: used } = await callWithFallback(env, model, (m) => geminiFetch(env)(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
-      method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY }, body,
-    }));
-    // Gemini 忙碌：交給排程稍後重試（不算失敗次數）
-    if (!res.ok) { const e = await geminiError(res.clone()); if (e instanceof TransientGenError) throw e; }
-    const data: any = await res.json().catch(() => ({}));
-    const raw: string = data?.candidates?.[0]?.content?.parts?.map((p: any) => p.text ?? '').join('') ?? '';
+    // 模型同寫文章（Claude 或 Gemini）；忙碌時丟出暫時性錯誤，交給排程稍後重試（不算失敗次數）
+    const r = await aiCall(env, { prompt: ideaPrompt(brand, s, account, history, avoid), maxTokens: 400, kind: 'idea', temperature: 1, schema: IDEA_SCHEMA }, now);
+    const raw = r.raw, used = r.model, res = { ok: true, status: 200 }, data = { usageMetadata: { promptTokenCount: r.inT, candidatesTokenCount: r.outT } };
     const idea = res.ok ? parseIdea(raw) : null;
     await env.DB.prepare(`INSERT INTO ai_generations(brand_id,provider,model,prompt_version,input_tokens,output_tokens,status,result,error_message,duration_ms,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
-      .bind(brand.id, 'gemini', used, 'idea', data?.usageMetadata?.promptTokenCount ?? 0, data?.usageMetadata?.candidatesTokenCount ?? 0, idea ? 'ok' : 'failed', idea ? JSON.stringify(idea) : null, idea ? null : `找題材失敗（HTTP ${res.status}）`, Date.now() - started, iso(now)).run();
+      .bind(brand.id, r.provider, used, 'idea', data?.usageMetadata?.promptTokenCount ?? 0, data?.usageMetadata?.candidatesTokenCount ?? 0, idea ? 'ok' : 'failed', idea ? JSON.stringify(idea) : null, idea ? null : `找題材失敗（HTTP ${res.status}）`, Date.now() - started, iso(now)).run();
     if (!idea) return null;
     const text = `${idea.topic}｜${idea.angle}`;
     if (!history.some((h) => similarity(text, h) >= SIMILAR)) return idea;

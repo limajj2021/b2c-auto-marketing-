@@ -1,17 +1,20 @@
 // 每晚自動優化：當地時間凌晨（避開 00:00 尖峰），每個品牌用一次 AI 呼叫，
 // 比較最近兩週「曝光最好」與「最差」的貼文，歸納 3～5 條具體寫法，存進 brand_learnings；
 // 隔天 generateThread（v4）會把它放進 prompt。資料不夠（少於 6 篇有數據）就不跑。
-import { BudgetError, canAfford, geminiFetch } from '../budget';
+import { BudgetError, canAfford } from '../budget';
 import { getBrand, getSettings } from '../db';
 import { logEvent } from '../log';
 import type { Env } from '../types';
 import { iso, localDate, zonedToUtc } from '../util/time';
-import { TransientGenError, callWithFallback, geminiError } from './gemini';
+import { TransientGenError } from './gemini';
+import { aiCall, pickProvider } from './provider';
 
 const RUN_FROM = '02:30';
 const RUN_UNTIL = '06:30';
 const MIN_POSTS = 6;
 const jitterMin = (brandId: string) => [...brandId].reduce((h, c) => (h * 33 + c.charCodeAt(0)) >>> 0, 5) % 60;
+
+const LEARN_SCHEMA = { type: 'object', properties: { notes: { type: 'array', items: { type: 'string' } } }, required: ['notes'], additionalProperties: false };
 
 export interface LearnPost { id: number; account: string; head: string; tag: string | null; parts: number; views: number; likes: number; replies: number; clicks: number }
 
@@ -66,6 +69,12 @@ ${prev.length ? `\n# 上一次的建議（數據不支持就推翻，有效就�
 只輸出 JSON：{"notes":["…","…"]}`;
 }
 
+/** 品牌寫作風格指南：從官方帳號歷史文章歸納一次、之後重複使用（不必每次重新分析歷史文章） */
+export async function getVoice(env: Env, brandId: string): Promise<string> {
+  const r = await env.DB.prepare('SELECT voice FROM brand_learnings WHERE brand_id=?').bind(brandId).first<{ voice: string | null }>().catch(() => null);
+  return (r?.voice ?? '').trim();
+}
+
 export async function getLearnings(env: Env, brandId: string): Promise<string[]> {
   const r = await env.DB.prepare('SELECT notes FROM brand_learnings WHERE brand_id=?').bind(brandId).first<{ notes: string }>().catch(() => null);
   try { const a = JSON.parse(r?.notes ?? '[]'); return Array.isArray(a) ? a.map(String).slice(0, 5) : []; } catch { return []; }
@@ -90,20 +99,17 @@ export async function nightlyLearn(env: Env, now: Date): Promise<'skipped' | 'no
   if (posts.length < MIN_POSTS) { await markRan(row?.notes ?? '[]', { ...stats, skipped: '數據不足' }); return 'no_data'; }
   if (!canAfford(env, 6)) return 'skipped';
   const prev = await getLearnings(env, brand.id);
-  const model = env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+  // Claude 額度吃緊（用到 70%）就先不做每晚優化，留給寫文章
+  const pick = await pickProvider(env, now);
+  if (!pick || pick.budget !== 'ok') return 'skipped';
   const started = Date.now();
   try {
-    const body = JSON.stringify({ contents: [{ role: 'user', parts: [{ text: learnPrompt(brand.name, posts, stats, prev) }] }], generationConfig: { temperature: 0.3, maxOutputTokens: 600, responseMimeType: 'application/json' } });
-    const { res, model: used } = await callWithFallback(env, model, (m) => geminiFetch(env)(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
-      method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY }, body,
-    }));
-    if (!res.ok) throw await geminiError(res);
-    const data: any = await res.json();
-    const raw: string = data?.candidates?.[0]?.content?.parts?.map((p: any) => p.text ?? '').join('') ?? '';
+    const r = await aiCall(env, { prompt: learnPrompt(brand.name, posts, stats, prev), maxTokens: 600, kind: 'learn', temperature: 0.3, schema: LEARN_SCHEMA }, now);
+    const raw = r.raw, used = r.model, data = { usageMetadata: { promptTokenCount: r.inT, candidatesTokenCount: r.outT } };
     const notes = (JSON.parse(raw.replace(/^```(?:json)?|```$/g, '').trim())?.notes ?? []).map((x: unknown) => String(x).trim().slice(0, 80)).filter(Boolean).slice(0, 5);
     if (!notes.length) throw new Error('AI 沒有給出建議');
     await env.DB.prepare(`INSERT INTO ai_generations(brand_id,provider,model,prompt_version,input_tokens,output_tokens,status,result,duration_ms,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)`)
-      .bind(brand.id, 'gemini', used, 'learn', data?.usageMetadata?.promptTokenCount ?? 0, data?.usageMetadata?.candidatesTokenCount ?? 0, 'ok', JSON.stringify(notes), Date.now() - started, iso(now)).run();
+      .bind(brand.id, r.provider, used, 'learn', data?.usageMetadata?.promptTokenCount ?? 0, data?.usageMetadata?.candidatesTokenCount ?? 0, 'ok', JSON.stringify(notes), Date.now() - started, iso(now)).run();
     await markRan(JSON.stringify(notes), stats);
     await logEvent(env, brand.id, 'info', 'nightly_learn', `每晚自動優化：依最近 ${stats.posts} 篇的成效更新了 ${notes.length} 條寫法`, { notes, stats });
     return 'done';

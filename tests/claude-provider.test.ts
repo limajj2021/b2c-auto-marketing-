@@ -1,0 +1,69 @@
+// 改用 Claude（有金鑰時）、每週用量上限 10%、行銷 Skills 按需載入、品牌風格指南
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { buildPrompt, generateThread } from '../src/ai/gemini';
+import { pickSkills } from '../src/ai/skills';
+import { claudeBudget, weekStart } from '../src/ai/usage';
+import { timing } from '../src/threads/api';
+import { jres, makeEnv, mockFetch } from './helpers';
+
+let restore = () => {};
+afterEach(() => restore());
+beforeAll(() => { timing.sleep = async () => {}; });
+const NOW = new Date('2026-12-02T04:00:00Z'); // 台北週三 12:00
+const claudeOk = (parts: string[]) => jres({ id: 'm', type: 'message', role: 'assistant', model: 'claude-opus-5-5', stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify({ parts, topic_tag: '活動贊助' }) }], usage: { input_tokens: 1000, output_tokens: 500, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } });
+
+describe('Claude provider', () => {
+  it('uses Claude with structured output and low effort when the key is set, and records usage', async () => {
+    const env: any = await makeEnv(); env.ANTHROPIC_API_KEY = 'sk-test';
+    const reqs: any[] = [];
+    const m = mockFetch((u, i) => { reqs.push({ u, body: JSON.parse(String(i?.body)) }); return claudeOk(['迎新預算只剩三千塊，你還在掃街？', '結尾？']); }); restore = m.restore;
+    const g = await generateThread(env, {}, NOW);
+    expect(reqs[0].u).toContain('api.anthropic.com/v1/messages');
+    expect(reqs[0].body).toMatchObject({ model: 'claude-opus-5-5', output_config: { effort: 'low', format: { type: 'json_schema' } } });
+    expect(g.parts[0]).toContain('迎新預算');
+    const r: any = await env.DB.prepare(`SELECT provider,model,input_tokens,output_tokens FROM ai_generations WHERE status='ok'`).first();
+    expect(r).toEqual({ provider: 'claude', model: 'claude-opus-5-5', input_tokens: 1000, output_tokens: 500 });
+  });
+
+  it('stays on Gemini without a Claude key', async () => {
+    const env: any = await makeEnv();
+    const m = mockFetch((u) => { expect(u).toContain('generativelanguage'); return jres({ candidates: [{ content: { parts: [{ text: JSON.stringify({ parts: ['新進同事薪水比你高？', '結尾？'] }) }] } }] }); }); restore = m.restore;
+    await generateThread(env, {}, NOW);
+  });
+
+  it('weekly cap = 10% of the budget across all brands; tight at 70% stops rewrites, 100% falls back to Gemini or pauses until Monday', async () => {
+    const env: any = await makeEnv(); env.ANTHROPIC_API_KEY = 'sk-test'; env.CLAUDE_WEEKLY_BUDGET_USD = '20';
+    expect(weekStart(NOW).toISOString()).toBe('2026-11-29T16:00:00.000Z'); // 台北週一 11/30 00:00
+    const spend = (inT: number, outT: number, at = '2026-12-01T00:00:00.000Z') => env.DB.prepare(`INSERT INTO ai_generations(brand_id,provider,model,prompt_version,input_tokens,output_tokens,status,created_at) VALUES('other','claude','claude-opus-5-5','v4:A',?,?,'ok',?)`).bind(inT, outT, at).run();
+    await spend(1_000_000, 0, '2026-11-25T00:00:00.000Z'); // 上週的不算
+    expect((await claudeBudget(env, NOW)).state).toBe('ok');
+    await spend(100_000, 55_000); // 0.4 + 1.1 = $1.5 ≥ 70% of $2
+    let b = await claudeBudget(env, NOW);
+    expect(b).toMatchObject({ state: 'tight', spentUsd: 1.5, capUsd: 2 });
+    // 吃緊時開頭慢鋪陳也不重寫（只呼叫一次）
+    let n = 0;
+    const m = mockFetch((u) => { if (u.includes('anthropic')) { n++; return claudeOk(['每到週末的午後，\n社團辦公室裡。', '結尾？']); } return jres({ candidates: [{ content: { parts: [{ text: JSON.stringify({ parts: ['Gemini 寫的鉤子？', '結尾？'] }) }] } }] }); }); restore = m.restore;
+    await generateThread(env, {}, NOW);
+    expect(n).toBe(1);
+    await spend(0, 30_000); // 再 $0.6 → 超過 $2
+    b = await claudeBudget(env, NOW);
+    expect(b.state).toBe('paused'); expect(b.resetAt).toBe('2026-12-06T16:00:00.000Z');
+    const g = await generateThread(env, {}, NOW); // 有 Gemini 金鑰 → 暫時改用 Gemini
+    expect(g.parts[0]).toContain('Gemini');
+    expect(n).toBe(1);
+    env.GEMINI_API_KEY = '';
+    await expect(generateThread(env, {}, NOW)).rejects.toThrow('下週一自動恢復');
+  });
+});
+
+describe('skills and brand voice', () => {
+  it('loads only the skills a task needs and puts the stored voice guide into the prompt', () => {
+    expect(pickSkills('write', { name: '史邦蛇', description: '幫活動找贊助' }, { services: '' } as any)).toContain('events');
+    expect(pickSkills('write', { name: 'X', description: '房仲' }, { services: '' } as any)).not.toContain('events');
+    expect(pickSkills('idea', { name: 'X', description: '' }, { services: '' } as any)).toEqual(['pillars']);
+    const s: any = { style_preset: '', thread_min: 4, thread_max: 7, fact_bank: '', content_tone: 't', content_topics: '[]', banned_words: '[]', services: '', audience: '' };
+    const p = buildPrompt({ id: 'b', name: '史邦蛇', industry: 'general', description: '幫活動找贊助', timezone: 'Asia/Taipei' } as any, s, { variant: 'v4', voice: '【語氣】像業內前輩' });
+    for (const k of ['品牌寫作風格', '不可照抄', '【語氣】像業內前輩', '避免 AI 語感', '主辦方的處境', '挑一個最適合的用就好']) expect(p).toContain(k);
+    expect(p).not.toContain('至少一次翻轉歸因');
+  });
+});

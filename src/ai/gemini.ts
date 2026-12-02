@@ -7,7 +7,10 @@ import { THREADS_MAX_CHARS, checkParts } from './compliance';
 import { toTag } from '../threads/topic';
 import { BudgetError, geminiFetch } from '../budget';
 import { similarity } from '../util/text';
-import { getLearnings } from './learn';
+import { getLearnings, getVoice } from './learn';
+import { aiCall } from './provider';
+import { pickSkills, skillText } from './skills';
+import type { BudgetState } from './usage';
 import { timing } from '../threads/api';
 
 export class QuotaError extends Error {}
@@ -15,7 +18,7 @@ export class QuotaError extends Error {}
 export interface GenResult { generationId: number; parts: string[]; issues: string[]; /** AI 為這篇挑的主題標籤 */ tag: string }
 /** autoPublish：全自動發文，寫完沒人會改，所以不能留空格給人補；fix：上一版沒過檢查的原因，這次要避開 */
 /** variant：底層 Prompt 版本（回測時可指定 v2／v3）；recent：同品牌最近發過或排好的開頭，避免各帳號寫出雷同的東西 */
-export interface GenOpts { topic?: string; account?: Account | null; rewriteOf?: string[]; pattern?: PatternKey; autoPublish?: boolean; fix?: string[]; variant?: 'v2' | 'v3' | 'v4'; recent?: string[]; angle?: string; learnings?: string[] }
+export interface GenOpts { topic?: string; account?: Account | null; rewriteOf?: string[]; pattern?: PatternKey; autoPublish?: boolean; fix?: string[]; variant?: 'v2' | 'v3' | 'v4'; recent?: string[]; angle?: string; learnings?: string[]; voice?: string }
 
 /** 底層 Prompt 版本：寫進 ai_generations.prompt_version（格式 v2:套路代號），方便日後比較哪個套路成效好 */
 export const PROMPT_VERSION = 'v4';
@@ -117,6 +120,7 @@ export function buildPrompt(brand: Brand, s: Settings, o: GenOpts = {}): string 
     `禁用詞：${jsonArr(s.banned_words).join('、') || '無'}`,
     `可引用數據（唯一可用的數字、引言、案例、報告來源）：\n${facts || '（無）'}`,
     `品牌寫作原則：${s.style_preset || '爭議化、數據化、具體化'}`,
+    v4 && o.voice ? `\n# 品牌寫作風格（從這個品牌官方帳號的歷史文章歸納，照這個語氣與節奏寫；只學寫法，不可照抄任何句子或案例）\n${o.voice}` : '',
     '',
     '# 本次套路',
     pat ? `使用「${pat.name}」當主架構：${pat.flow}` : '從文化對比、荒謬場景、打臉迷思、反常識金句、只在乎三件事、揭弊、錢從哪來中挑一個最適合主題的當主架構。',
@@ -140,13 +144,16 @@ export function buildPrompt(brand: Brand, s: Settings, o: GenOpts = {}): string 
     '・條列時每一項獨立一行，用 emoji 或 1️⃣2️⃣3️⃣ 開頭；項目的說明寫在下一行，不要跟在同一行後面。',
     '・行首、行尾不要空格。',
     '・懸念切割：前一則停在「真相是……」「而是⋯」，下一則開頭重複這句再揭曉。',
-    '・至少一次翻轉歸因：「這不是你能力的問題，而是＿＿的問題」。',
-    '・至少一組二元對比，例如：成本 vs 投資、被管理者 vs 資產、要錢 vs 創造價值。',
-    '・重新定義：「＿＿在意的不是＿＿，而是＿＿」。',
+    ...(v4 ? ['・翻轉歸因、二元對比（成本 vs 投資、要錢 vs 創造價值）、重新定義，挑一個最適合的用就好，不要三個都用。'] : [
+      '・至少一次翻轉歸因：「這不是你能力的問題，而是＿＿的問題」。',
+      '・至少一組二元對比，例如：成本 vs 投資、被管理者 vs 資產、要錢 vs 創造價值。',
+      '・重新定義：「＿＿在意的不是＿＿，而是＿＿」。',
+    ]),
     '・關鍵詞用「」框起來；emoji 只當段落標記（👉💬1️⃣2️⃣3️⃣🚫💥🧭🔍📩🤔📈🧠✔️），每則最多 3 個。',
     '・語氣直接、略帶挑釁（別傻了、醒醒吧、錯！），但最後一定站在讀者這邊；不得人身攻擊、歧視、針對特定個人或品牌。',
     '・不加 hashtag，不寫「總之」，不寫網址。',
     '',
+    ...(v4 ? ['# 行銷寫作守則', skillText(pickSkills('write', brand, s)), ''] : []),
     '# 事實規則（最高優先，違反就整串作廢）',
     v3 ? '・統計數字、比例、排名、報告、引言、客戶案例只能來自「可引用數據」，並寫出來源；情境裡的假設金額可以用，但要寫成「假設」「例如」。'
       : '・數字、比例、金額、排名、報告、引言、客戶案例只能來自「可引用數據」，並寫出來源。',
@@ -312,7 +319,14 @@ export async function geminiError(res: Response): Promise<Error> {
   return isBusy(res.status) ? new TransientGenError(msg) : new Error(msg);
 }
 
-/** 呼叫 Gemini 產生一串貼文並記錄用量。額度不足丟 QuotaError（呼叫端須保留既有草稿、不再生成）。 */
+/** 串文輸出格式（Claude 結構化輸出用；Gemini 只靠 prompt 要求 JSON） */
+export const THREAD_SCHEMA = {
+  type: 'object',
+  properties: { parts: { type: 'array', items: { type: 'string' } }, topic_tag: { type: 'string' } },
+  required: ['parts', 'topic_tag'], additionalProperties: false,
+};
+
+/** 呼叫 AI（Claude 或 Gemini）產生一串貼文並記錄用量。額度不足丟 QuotaError（呼叫端須保留既有草稿、不再生成）。 */
 export async function generateThread(env: Env, o: GenOpts = {}, now = new Date()): Promise<GenResult> {
   const brand = await getBrand(env);
   const s = await getSettings(env, brand.id);
@@ -327,44 +341,30 @@ export async function generateThread(env: Env, o: GenOpts = {}, now = new Date()
   }
   const pattern = o.pattern ?? pickPattern(!!s.fact_bank?.trim(), last?.v?.split(':')[1]);
   if (variant === 'v4' && !o.learnings) o = { ...o, learnings: await getLearnings(env, brand.id) };
+  if (variant === 'v4' && o.voice === undefined) o = { ...o, voice: await getVoice(env, brand.id) };
   o = { ...o, pattern, variant, angle: o.angle ?? OPENING_ANGLES[Math.floor(Math.random() * OPENING_ANGLES.length)] };
-  const model = env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
   const started = Date.now();
-  let usedModel = model;
+  let usedModel = '', provider = 'gemini', budget: BudgetState = 'ok';
   const record = async (status: string, text: string | null, err: string | null, inT = 0, outT = 0) =>
     (await env.DB.prepare(
       `INSERT INTO ai_generations(brand_id,provider,model,prompt_version,input_tokens,output_tokens,status,result,error_message,duration_ms,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-    ).bind(brand.id, 'gemini', usedModel, `${variant}:${pattern}`, inT, outT, status, text, err, Date.now() - started, iso(now)).run()).meta.last_row_id as number;
+    ).bind(brand.id, provider, usedModel || env.GEMINI_MODEL || 'gemini-3.5-flash-lite', `${variant}:${pattern}`, inT, outT, status, text, err, Date.now() - started, iso(now)).run()).meta.last_row_id as number;
   const { min, max } = threadRange(s, variant === 'v4');
-  const call = (m: string) => geminiFetch(env)(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY },
-    body: JSON.stringify({
-      contents: [{ role: 'user', parts: [{ text: buildPrompt(brand, s, o) }] }],
-      generationConfig: { temperature: 0.9, maxOutputTokens: 3000, responseMimeType: 'application/json' },
-    }),
-  });
+  let inT = 0, outT = 0;
   try {
-    // Gemini 忙碌時先換備援模型試一次；還是忙就丟出「暫時性錯誤」，由排程隔一段時間再試
-    let { res, model: used } = await callWithFallback(env, model, call);
-    usedModel = used;
-    let data: any = null, raw = '';
-    // 格式壞掉（JSON 沒寫好、整串塞成一則）：自動再寫一次
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (attempt) res = await call(used);
-      if (!res.ok) break;
-      data = await res.json();
-      raw = data?.candidates?.[0]?.content?.parts?.map((p: any) => p.text ?? '').join('') ?? '';
-      if (wellFormed(raw, max === 1 ? 1 : Math.min(2, min))) break;
-    }
-    if (!res.ok) throw await geminiError(res);
-    if (!raw.trim()) throw new Error('Gemini 回傳空內容');
+    // 模型：有 Claude 金鑰用 Claude（結構化輸出，格式不會壞）；否則 Gemini（忙碌時換備援模型，再忙由排程稍後重試）
+    const prompt = buildPrompt(brand, s, o);
+    const call = async () => { const r = await aiCall(env, { prompt, maxTokens: 3000, kind: 'write', schema: THREAD_SCHEMA }, now); usedModel = r.model; provider = r.provider; budget = r.budget; inT += r.inT; outT += r.outT; return r.raw; };
+    let raw = await call();
+    // 格式壞掉（JSON 沒寫好、整串塞成一則）：自動再寫一次；Claude 額度吃緊時不重寫
+    if (!wellFormed(raw, max === 1 ? 1 : Math.min(2, min)) && budget === 'ok') raw = await call();
+    if (!raw.trim()) throw new Error('AI 回傳空內容');
     if (!wellFormed(raw, max === 1 ? 1 : Math.min(2, min))) throw new Error('AI 回傳的格式不正確（重試後仍失敗），稍後再試');
     const e = effective(o.account ?? null, s);
     const parts = appendCta(parseParts(raw).map(tidyPart).filter(Boolean).slice(0, max), e.cta, postLink(s));
-    const id = await record('ok', JSON.stringify(parts), null, data?.usageMetadata?.promptTokenCount ?? 0, data?.usageMetadata?.candidatesTokenCount ?? 0);
+    const id = await record('ok', JSON.stringify(parts), null, inT, outT);
     // v4：開頭是慢鋪陳，或跟同品牌最近的開頭太像（含其他帳號）→ 帶著原因重寫一次
-    if (variant === 'v4' && !o.fix?.length) {
+    if (variant === 'v4' && !o.fix?.length && budget === 'ok') { // Claude 額度吃緊時不重寫
       // 只比第一行（最後一則會被系統加上 CTA 與連結，不能拿來比）
       const head = parseParts(raw).map(tidyPart).filter(Boolean)[0]?.split('\n').find(Boolean) ?? '';
       const why = SLOW_OPENER.test(parts[0].trim()) ? '第一行是慢慢鋪陳的場景，沒有張力：第一行改成衝突、反問、反常識結論或具體金額'
@@ -373,7 +373,7 @@ export async function generateThread(env: Env, o: GenOpts = {}, now = new Date()
     }
     return { generationId: id, parts, tag: parseTag(raw), issues: checkParts(parts, { industry: brand.industry, bannedWords: jsonArr(s.banned_words) }) };
   } catch (e) {
-    await record('failed', null, String((e as Error).message).slice(0, 300));
+    await record('failed', null, String((e as Error).message).slice(0, 300), inT, outT);
     throw e;
   }
 }

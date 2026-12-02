@@ -15,6 +15,12 @@ export interface Env {
   // 非機密變數
   GEMINI_MODEL?: string;
   GEMINI_FALLBACK_MODEL?: string;
+  /** Claude API 金鑰（Cloudflare secret）；有設定就改用 Claude 寫文章 */
+  ANTHROPIC_API_KEY?: string;
+  CLAUDE_MODEL?: string;
+  /** Claude API 每週預算（美元，預設 20）與日常生成可用比例（預設 0.1＝10%） */
+  CLAUDE_WEEKLY_BUDGET_USD?: string;
+  CLAUDE_WEEKLY_SHARE?: string;
   // 加密憑證用金鑰（缺少時退回 SESSION_SECRET）；Threads App 為所有客戶共用的 Meta App
   CRED_ENC_KEY?: string;
   THREADS_APP_ID?: string;
