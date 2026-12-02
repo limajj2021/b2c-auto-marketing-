@@ -47,6 +47,13 @@ FROM threads_accounts_archive WHERE archive_id=<archive_id>;
 - 每行 15～18 字（客戶指定：最少 15、最多 18，不要寫滿到 20），不要三五個字就換行。
 - 寫在 `buildPrompt` 的「斷行嚴格規則」，並由 `tidyPart`／`mergeShortLines` 在存檔前強制修正；`tests/matrix.test.ts` 有檢查。
 
+## AI 模型與用量
+- 寫文章的模型由 `src/ai/provider.ts` 決定：Cloudflare secret `ANTHROPIC_API_KEY` 有設定就用 Claude（`claude-opus-5-5`，low effort、結構化輸出），否則用 Gemini。
+- **Claude 日常用量上限**：每週 API 預算（`CLAUDE_WEEKLY_BUDGET_USD`，預設 20 美元）的 10%（`CLAUDE_WEEKLY_SHARE`），所有工作區加總、台灣時間週一重置（`src/ai/usage.ts`）。
+  到 70%：不重寫、不做每晚優化；到 100%：改用 Gemini，沒有 Gemini 就暫停到下週一。新增任何會呼叫模型的功能都必須走 `aiCall`，才會被計入。
+- 這是用 token × 牌價的保守估算；Claude Pro／Max 訂閱的額度不能接到伺服器使用，也讀不到。
+- 品牌寫作風格存在 `brand_learnings.voice`（歸納一次後重用，不放原文）；行銷 Skills 精簡版在 `src/ai/skills.ts`（來源 coreyhaines31/marketingskills，MIT），按需載入，不要整份貼進 prompt。
+
 ## 代客戶操作的規則
 - **幫客戶寫或試發的貼文，一律先放進草稿**，由客戶在後台審核後自己發布；除非客戶明確說「直接發布」，不可以代為公開發出。
 
