@@ -67,3 +67,12 @@ describe('skills and brand voice', () => {
     expect(p).not.toContain('至少一次翻轉歸因');
   });
 });
+
+describe('thread length cap', () => {
+  it('keeps the ending when the model writes too many parts', async () => {
+    const { fitParts } = await import('../src/ai/gemini');
+    expect(fitParts(['1', '2', '3', '4', '5', '6', 'CTA'], 5)).toEqual(['1', '2', '3', '4', 'CTA']);
+    expect(fitParts(['1', '2'], 5)).toEqual(['1', '2']);
+    expect(fitParts(['1', '2', '3'], 1)).toEqual(['1']);
+  });
+});

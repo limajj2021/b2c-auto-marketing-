@@ -245,6 +245,12 @@ export function mergeShortLines(lines: string[]): string[] {
   return out;
 }
 
+/** 則數超過上限時保留開頭與最後一則（結論與邀請都在最後，不能被切掉），中間多出來的捨棄 */
+export function fitParts(parts: string[], max: number): string[] {
+  if (parts.length <= max) return parts;
+  return max <= 1 ? parts.slice(0, 1) : [...parts.slice(0, max - 1), parts[parts.length - 1]];
+}
+
 /** 讀出模型給的主題標籤（沒有就是空字串） */
 export function parseTag(raw: string): string {
   try { const j = JSON.parse(raw.trim().replace(/^```(?:json)?\s*|\s*```$/g, '')); return toTag(j?.topic_tag ?? ''); } catch { return ''; }
@@ -361,7 +367,7 @@ export async function generateThread(env: Env, o: GenOpts = {}, now = new Date()
     if (!raw.trim()) throw new Error('AI 回傳空內容');
     if (!wellFormed(raw, max === 1 ? 1 : Math.min(2, min))) throw new Error('AI 回傳的格式不正確（重試後仍失敗），稍後再試');
     const e = effective(o.account ?? null, s);
-    const parts = appendCta(parseParts(raw).map(tidyPart).filter(Boolean).slice(0, max), e.cta, postLink(s));
+    const parts = appendCta(fitParts(parseParts(raw).map(tidyPart).filter(Boolean), max), e.cta, postLink(s));
     const id = await record('ok', JSON.stringify(parts), null, inT, outT);
     // v4：開頭是慢鋪陳，或跟同品牌最近的開頭太像（含其他帳號）→ 帶著原因重寫一次
     if (variant === 'v4' && !o.fix?.length && budget === 'ok') { // Claude 額度吃緊時不重寫
