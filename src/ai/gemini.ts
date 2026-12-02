@@ -95,8 +95,71 @@ export function threadRange(s: Pick<Settings, 'thread_min' | 'thread_max'>, v4: 
   return { min, max };
 }
 
+/** 把套路的段落平均分到 n 則：第 1 則是鉤子，最後一則是收尾與邀請 */
+export function partPlan(flow: string, n: number): string[] {
+  const beats = flow.replace(/before\s*→\s*after/g, 'before 對比 after').split('→').map((x) => x.trim()).filter(Boolean);
+  if (n <= 1) return [beats.join(' → ')];
+  const head = beats[0], mid = beats.slice(1, -1), tail = beats.length > 1 ? beats[beats.length - 1] : '收尾';
+  const slots = n - 2, plan = [head];
+  for (let i = 0; i < slots; i++) {
+    const a = Math.floor((i * mid.length) / slots), b = Math.floor(((i + 1) * mid.length) / slots);
+    plan.push(mid.slice(a, Math.max(b, a + 1)).join(' → ') || '延伸前一則的論點，給一個具體例子');
+  }
+  plan.push(`${tail} → 一句讀者答得出來的問句 → 一句低門檻邀請，以 👇 結尾`);
+  return plan;
+}
+
+/** 簡體字（只列沒有歧義、繁體不會用到的字） */
+export const SIMPLIFIED = /[们这个为运两说会时对现经样实题让还过网问间关开动产业务员东书买卖钱银写级认识请读谁谈质资进远选预头体广电话从众优价办场赞]/;
+
+/**
+ * v5：有品牌風格指南的品牌用這版。依 Gemini Flash-Lite 實測：規則一多、互相矛盾，它就會漏掉結尾、拆成一行一則、亂用實績數字；
+ * 所以只留必要規則、依重要性排序，並把套路直接展開成每一則要寫什麼。
+ */
+export function buildVoicePrompt(brand: Brand, s: Settings, o: GenOpts): string {
+  const e = effective(o.account ?? null, s);
+  const { max } = threadRange(s, true);
+  const facts = s.fact_bank?.trim() || '';
+  const pat = PATTERNS[o.pattern ?? 'C'];
+  const plan = partPlan(pat.flow, max);
+  return [
+    `你是「${brand.name}」的 Threads 小編${e.persona ? `（人設：${e.persona}）` : ''}。請用這個品牌官方帳號的口吻，寫一串 ${max} 則的 Threads 串文。`,
+    '',
+    '# 品牌',
+    `介紹：${brand.description}`,
+    `服務：${s.services}`,
+    `讀者：${s.audience}`,
+    o.topic ? `這次的主題（一定要圍繞它）：${o.topic}` : `可選主題：${e.topics.join('、') || '品牌服務相關'}（挑一個跟最近的貼文不同的）`,
+    facts ? `可以引用的事實（只有這些，不可另外編數字或案例）：\n${facts}` : '沒有可引用的數字：不要寫任何統計、比例或研究，需要時用「假設」「例如」的情境。',
+    '',
+    '# 品牌寫作風格（最重要。只學語氣、節奏和寫法，不可照抄任何句子或案例）',
+    o.voice!,
+    '',
+    `# 這篇的寫法：「${pat.name}」，每一則要寫的內容`,
+    ...plan.map((x, i) => `第 ${i + 1} 則：${x}`),
+    `（「＿＿」換成這次主題的具體內容。這篇的開頭角度：${o.angle ?? OPENING_ANGLES[0]}）`,
+    '',
+    '# 必守規則',
+    `1. 剛好寫 ${max} 則：第 1 則 2～4 行，只丟問題或衝突、不給答案；其他每則 3～8 行、只講一個重點。`,
+    '2. 排版：每行 15～18 個字，只在標點或 emoji 後面換行，絕不在一句話中間換行；一個位置只放一個標點（不要「，。」）；段落之間空一行，不用「-」分隔。',
+    '3. 自然、像真人講話：「不是＿＿，而是＿＿」整串最多一次；不要「結果？」「答案很簡單：」這種自問自答；挑釁詞（別傻了、醒醒吧、錯！）整串最多一個。',
+    '4. 一律繁體中文，不加 hashtag，不寫網址或 LINE ID（系統會自動附上）。',
+    // 行銷 Skills：鉤子、AI 語感、邀請已由風格指南與第 3 條涵蓋，這裡只補其他用得到的
+    skillText(pickSkills('write', brand, s).filter((k) => !['hooks', 'ai_tells', 'persuasion'].includes(k))),
+    o.learnings?.length ? `5. 最近成效數據歸納的寫法（優先照做）：${o.learnings.join('；')}` : null,
+    o.recent?.length ? `\n# 最近已經寫過的開頭（題材、場景、開頭都不能跟這些相似）\n${o.recent.slice(0, 12).map((h) => `・${h}`).join('\n')}` : null,
+    o.fix?.length ? `\n# 上一版沒有通過，這次一定要改掉\n${o.fix.map((x) => `・${x}`).join('\n')}` : null,
+    o.rewriteOf ? `\n# 改寫\n保留核心觀點，鉤子、切角、用字、例子都要不同。原文：\n${o.rewriteOf.map((p, i) => `(${i + 1}) ${p}`).join('\n')}` : null,
+    '',
+    '# 輸出',
+    '只輸出 JSON：{"parts":["第1則",...],"topic_tag":"主題標籤"}。topic_tag 是 2～8 個字的具體興趣社群（例如「校園活動企劃」「畢展籌備」），不用品牌名稱、不含 #。',
+  ].filter((x) => x !== null).join('\n').replace(/\n{3,}/g, '\n\n');
+}
+
 /** 只用品牌公開資料與企業提供的數據；不得放入任何顧客資料。 */
 export function buildPrompt(brand: Brand, s: Settings, o: GenOpts = {}): string {
+  // 品牌有寫作風格指南時用精簡版（v5）：規則少、不互相打架，並直接給每一則的大綱
+  if ((o.variant ?? ACTIVE_PROMPT) === 'v4' && o.voice) return buildVoicePrompt(brand, s, o);
   const e = effective(o.account ?? null, s);
   const regulated = REGULATED_INDUSTRIES.includes(brand.industry);
   const v4 = (o.variant ?? ACTIVE_PROMPT) === 'v4';
@@ -364,7 +427,7 @@ export async function generateThread(env: Env, o: GenOpts = {}, now = new Date()
   const record = async (status: string, text: string | null, err: string | null, inT = 0, outT = 0) =>
     (await env.DB.prepare(
       `INSERT INTO ai_generations(brand_id,provider,model,prompt_version,input_tokens,output_tokens,status,result,error_message,duration_ms,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-    ).bind(brand.id, provider, usedModel || env.GEMINI_MODEL || 'gemini-3.5-flash-lite', `${variant}:${pattern}`, inT, outT, status, text, err, Date.now() - started, iso(now)).run()).meta.last_row_id as number;
+    ).bind(brand.id, provider, usedModel || env.GEMINI_MODEL || 'gemini-3.5-flash-lite', `${variant === 'v4' && o.voice ? 'v5' : variant}:${pattern}`, inT, outT, status, text, err, Date.now() - started, iso(now)).run()).meta.last_row_id as number;
   const { min, max } = threadRange(s, variant === 'v4');
   let inT = 0, outT = 0;
   try {
@@ -383,7 +446,8 @@ export async function generateThread(env: Env, o: GenOpts = {}, now = new Date()
     if (variant === 'v4' && !o.fix?.length && budget === 'ok') { // Claude 額度吃緊時不重寫
       // 只比第一行（最後一則會被系統加上 CTA 與連結，不能拿來比）
       const head = parseParts(raw).map(tidyPart).filter(Boolean)[0]?.split('\n').find(Boolean) ?? '';
-      const why = SLOW_OPENER.test(parts[0].trim()) ? '第一行是慢慢鋪陳的場景，沒有張力：第一行改成衝突、反問、反常識結論或具體金額'
+      const why = SIMPLIFIED.test(parts.join('')) ? `出現簡體字（${parts.join('').match(SIMPLIFIED)![0]}）：全部改用繁體中文`
+        : SLOW_OPENER.test(parts[0].trim()) ? '第一行是慢慢鋪陳的場景，沒有張力：第一行改成衝突、反問、反常識結論或具體金額'
         : o.recent?.some((r) => similarity(head, r) >= 0.5) ? `開頭跟同品牌最近的貼文太像（${o.recent.find((r) => similarity(head, r) >= 0.5)}）：換一個完全不同的題材與開頭` : '';
       if (why) return generateThread(env, { ...o, fix: [why] }, now);
     }

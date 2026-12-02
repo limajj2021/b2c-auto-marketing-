@@ -63,7 +63,7 @@ describe('skills and brand voice', () => {
     expect(pickSkills('idea', { name: 'X', description: '' }, { services: '' } as any)).toEqual(['pillars']);
     const s: any = { style_preset: '', thread_min: 4, thread_max: 7, fact_bank: '', content_tone: 't', content_topics: '[]', banned_words: '[]', services: '', audience: '' };
     const p = buildPrompt({ id: 'b', name: '史邦蛇', industry: 'general', description: '幫活動找贊助', timezone: 'Asia/Taipei' } as any, s, { variant: 'v4', voice: '【語氣】像業內前輩' });
-    for (const k of ['品牌寫作風格', '不可照抄', '【語氣】像業內前輩', '避免 AI 語感', '主辦方的處境', '挑一個最適合的用就好']) expect(p).toContain(k);
+    for (const k of ['品牌寫作風格', '不可照抄', '【語氣】像業內前輩', '像真人講話', '主辦方的處境', '寫完自己刪一輪']) expect(p).toContain(k);
     expect(p).not.toContain('至少一次翻轉歸因');
   });
 });
@@ -77,5 +77,20 @@ describe('thread length cap', () => {
     expect(r.join('').replace(/\n/g, '')).toBe('鉤子？短一短二比較長的一段內容在這裡短三結尾邀請👇'.replace(/\n/g, '')); // 一句都沒丟
     expect(fitParts(['1', '2'], 5)).toEqual(['1', '2']);
     expect(fitParts(['1', '2', '3'], 1)).toEqual(['1\n\n2\n\n3']);
+  });
+});
+
+describe('v5 voice prompt', () => {
+  it('is compact, gives a per-part plan and flags simplified Chinese', async () => {
+    const { buildPrompt, partPlan, SIMPLIFIED } = await import('../src/ai/gemini');
+    const plan = partPlan('A → B → C → 「想像一下：」before→after ×3 → 三贏 → 我們', 5);
+    expect(plan).toHaveLength(5); expect(plan[0]).toBe('A'); expect(plan[4]).toContain('👇');
+    expect(plan.join('|')).toContain('before 對比 after');
+    const s: any = { style_preset: '', thread_min: 4, thread_max: 7, fact_bank: '自述：200 萬', content_tone: 't', content_topics: '[]', banned_words: '[]', services: '贊助顧問', audience: '社團' };
+    const p = buildPrompt({ id: 'b', name: '史邦蛇', industry: 'general', description: 'd', timezone: 'Asia/Taipei' } as any, s, { variant: 'v4', voice: '【語氣】前輩', pattern: 'C', recent: ['舊開頭'] });
+    for (const k of ['剛好寫 5 則', '第 1 則：', '第 5 則：', '【語氣】前輩', '舊開頭', '自述：200 萬']) expect(p).toContain(k);
+    expect(p).not.toContain('新進同事'); // 不再夾帶別的品牌的例子
+    expect(p.length).toBeLessThan(3000);
+    expect(SIMPLIFIED.test('其實不是靠运气')).toBe(true); expect(SIMPLIFIED.test('其實不是靠運氣，後來發現')).toBe(false);
   });
 });
