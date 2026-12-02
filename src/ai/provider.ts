@@ -16,6 +16,8 @@ export interface AiReq {
   /** 要求 JSON 時給 schema（Claude 用結構化輸出；Gemini 用 JSON 模式） */
   schema?: Record<string, unknown>;
   temperature?: number;
+  /** 指定 Gemini 模型（回測比較用）；沒給就用 GEMINI_MODEL */
+  model?: string;
 }
 export interface AiRes { raw: string; inT: number; outT: number; provider: 'claude' | 'gemini'; model: string; budget: BudgetState }
 
@@ -61,7 +63,7 @@ async function claudeCall(env: Env, req: AiReq): Promise<Omit<AiRes, 'budget'>> 
 }
 
 async function geminiCall(env: Env, req: AiReq): Promise<Omit<AiRes, 'budget'>> {
-  const model = env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+  const model = req.model || env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
   const body = JSON.stringify({
     contents: [{ role: 'user', parts: [{ text: req.prompt }] }],
     generationConfig: { temperature: req.temperature ?? 0.9, maxOutputTokens: req.maxTokens, ...(req.schema ? { responseMimeType: 'application/json' } : {}) },

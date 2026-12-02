@@ -18,7 +18,7 @@ export class QuotaError extends Error {}
 export interface GenResult { generationId: number; parts: string[]; issues: string[]; /** AI 為這篇挑的主題標籤 */ tag: string }
 /** autoPublish：全自動發文，寫完沒人會改，所以不能留空格給人補；fix：上一版沒過檢查的原因，這次要避開 */
 /** variant：底層 Prompt 版本（回測時可指定 v2／v3）；recent：同品牌最近發過或排好的開頭，避免各帳號寫出雷同的東西 */
-export interface GenOpts { topic?: string; account?: Account | null; rewriteOf?: string[]; pattern?: PatternKey; autoPublish?: boolean; fix?: string[]; variant?: 'v2' | 'v3' | 'v4'; recent?: string[]; angle?: string; learnings?: string[]; voice?: string; /** v5：這篇可不可以提自家實績數字（約三篇一次，避免行銷感太重） */ brag?: boolean }
+export interface GenOpts { topic?: string; account?: Account | null; rewriteOf?: string[]; pattern?: PatternKey; autoPublish?: boolean; fix?: string[]; variant?: 'v2' | 'v3' | 'v4'; recent?: string[]; angle?: string; learnings?: string[]; voice?: string; /** v5：這篇可不可以提自家實績數字（約三篇一次，避免行銷感太重） */ brag?: boolean; /** 指定 Gemini 模型（回測比較用） */ model?: string }
 
 /** 底層 Prompt 版本：寫進 ai_generations.prompt_version（格式 v2:套路代號），方便日後比較哪個套路成效好 */
 export const PROMPT_VERSION = 'v4';
@@ -449,7 +449,7 @@ export async function generateThread(env: Env, o: GenOpts = {}, now = new Date()
   try {
     // 模型：有 Claude 金鑰用 Claude（結構化輸出，格式不會壞）；否則 Gemini（忙碌時換備援模型，再忙由排程稍後重試）
     const prompt = buildPrompt(brand, s, o);
-    const call = async () => { const r = await aiCall(env, { prompt, maxTokens: 3000, kind: 'write', schema: THREAD_SCHEMA }, now); usedModel = r.model; provider = r.provider; budget = r.budget; inT += r.inT; outT += r.outT; return r.raw; };
+    const call = async () => { const r = await aiCall(env, { prompt, maxTokens: 3000, kind: 'write', schema: THREAD_SCHEMA, model: o.model }, now); usedModel = r.model; provider = r.provider; budget = r.budget; inT += r.inT; outT += r.outT; return r.raw; };
     let raw = await call();
     // 格式壞掉（JSON 沒寫好、整串塞成一則）：自動再寫一次；Claude 額度吃緊時不重寫
     if (!wellFormed(raw, max === 1 ? 1 : Math.min(2, min)) && budget === 'ok') raw = await call();

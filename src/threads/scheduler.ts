@@ -423,7 +423,9 @@ export async function runBacktest(env: Env, now: Date): Promise<void> {
   for (const r of rows) {
     if (!canAfford(env, 10)) return;
     try {
-      const g = await generateThread(env, { account: accts.find((a) => a.id === r.account_id) ?? null, variant: r.variant, pattern: r.pattern as any }, now);
+      // variant 可以帶模型，例如 v4@gemini-3.5-flash（只影響這次回測）
+      const [variant, model] = String(r.variant).split('@');
+      const g = await generateThread(env, { account: accts.find((a) => a.id === r.account_id) ?? null, variant: variant as any, pattern: r.pattern as any, model }, now);
       await env.DB.prepare(`UPDATE backtest_runs SET status='done',parts=?,tag=?,done_at=? WHERE id=?`).bind(JSON.stringify(g.parts), g.tag, iso(now), r.id).run();
     } catch (e) {
       if (e instanceof BudgetError) throw e;
