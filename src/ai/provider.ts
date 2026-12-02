@@ -66,7 +66,12 @@ async function geminiCall(env: Env, req: AiReq): Promise<Omit<AiRes, 'budget'>> 
   const model = req.model || env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
   const body = JSON.stringify({
     contents: [{ role: 'user', parts: [{ text: req.prompt }] }],
-    generationConfig: { temperature: req.temperature ?? 0.9, maxOutputTokens: req.maxTokens, ...(req.schema ? { responseMimeType: 'application/json' } : {}) },
+    generationConfig: {
+      temperature: req.temperature ?? 0.9, maxOutputTokens: req.maxTokens, ...(req.schema ? { responseMimeType: 'application/json' } : {}),
+      // 非 Lite 模型（例如 Gemini Flash）會先思考：實測會把草稿、字數檢查寫進貼文、也常超過 100 秒逾時。
+      // 所以強制結構化輸出（只能回 JSON），並把思考程度調低
+      ...(!/lite/.test(model) ? { ...(req.schema ? { responseJsonSchema: req.schema } : {}), thinkingConfig: { thinkingLevel: 'low' } } : {}),
+    },
   });
   const { res, model: used } = await callWithFallback(env, model, (m) => geminiFetch(env)(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY }, body,
