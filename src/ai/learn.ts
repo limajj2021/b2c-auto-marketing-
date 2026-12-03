@@ -6,7 +6,7 @@ import { getBrand, getSettings } from '../db';
 import { logEvent } from '../log';
 import type { Brand, Env, Settings } from '../types';
 import { iso, localDate, zonedToUtc } from '../util/time';
-import { TransientGenError } from './gemini';
+import { STOCK_OPENERS, TransientGenError } from './gemini';
 import { aiCall, pickProvider } from './provider';
 
 const RUN_FROM = '02:30';
@@ -63,9 +63,12 @@ ${sorted.slice(-6).reverse().map(line).join('\n')}
 主題標籤平均曝光：${stats.tags.map((t) => `#${t.tag}(${t.n}篇,${t.avg})`).join('、') || '無'}
 ${prev.length ? `\n# 上一次的建議（數據不支持就推翻，有效就保留）\n${prev.map((x) => `・${x}`).join('\n')}\n` : ''}
 請比較好與差的差別，歸納 3～5 條「下一篇該怎麼寫」的具體做法，每條一句、40 字內：
-1. 只根據上面的數據，不要引用外部研究或編造數字；樣本少的就說「傾向」。
-2. 要具體到能直接照做（第一行怎麼寫、題材往哪個方向、幾則、用什麼標籤），不要空泛的「要有價值」。
-3. 不要建議誇大、保證或任何違規說法。
+1. 只根據上面的數據，不要引用外部研究或編造數字；某個標籤或題材少於 3 篇就不能下結論，不要拿來當建議。
+2. 只給方向，不要給具體句子或開頭（例如不要寫「用『我真的不懂』開頭」），也不要建議 @ 標註帳號。
+3. 不要叫所有帳號都寫同一個題材；題材建議要回到品牌的服務範圍，並保持多樣。
+4. 4 則以內與 5 則以上的平均差距小於兩成時，不要對則數下結論。
+5. 要具體到能直接照做（第一行怎麼寫、題材往哪個方向、幾則、用什麼標籤），不要空泛的「要有價值」。
+6. 不要建議誇大、保證或任何違規說法。
 只輸出 JSON：{"notes":["…","…"]}`;
 }
 
@@ -163,7 +166,9 @@ export async function nightlyLearn(env: Env, now: Date): Promise<'skipped' | 'no
   try {
     const r = await aiCall(env, { prompt: learnPrompt(brand.name, posts, stats, prev), maxTokens: 600, kind: 'learn', temperature: 0.3, schema: LEARN_SCHEMA }, now);
     const raw = r.raw, used = r.model, data = { usageMetadata: { promptTokenCount: r.inT, candidatesTokenCount: r.outT } };
-    const notes = (JSON.parse(raw.replace(/^```(?:json)?|```$/g, '').trim())?.notes ?? []).map((x: unknown) => String(x).trim().slice(0, 80)).filter(Boolean).slice(0, 5);
+    const notes = (JSON.parse(raw.replace(/^```(?:json)?|```$/g, '').trim())?.notes ?? []).map((x: unknown) => String(x).trim().slice(0, 80)).filter(Boolean)
+      // 防呆：不能有禁用套話、@ 帳號或照抄用的引號句子
+      .filter((n: string) => !STOCK_OPENERS.some((w) => n.includes(w)) && !/@/.test(n) && !/[「『][^」』]{6,}[」』]開頭/.test(n)).slice(0, 5);
     if (!notes.length) throw new Error('AI 沒有給出建議');
     await env.DB.prepare(`INSERT INTO ai_generations(brand_id,provider,model,prompt_version,input_tokens,output_tokens,status,result,duration_ms,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)`)
       .bind(brand.id, r.provider, used, 'learn', data?.usageMetadata?.promptTokenCount ?? 0, data?.usageMetadata?.candidatesTokenCount ?? 0, 'ok', JSON.stringify(notes), Date.now() - started, iso(now)).run();

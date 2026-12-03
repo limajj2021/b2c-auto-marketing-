@@ -133,7 +133,8 @@ export function buildVoicePrompt(brand: Brand, s: Settings, o: GenOpts): string 
   const { max } = threadRange(s, true);
   const facts = s.fact_bank?.trim() || '';
   const pat = PATTERNS[o.pattern ?? 'C'];
-  const plan = partPlan(pat.flow, max);
+  // 有設定 CTA 時系統會在最後自動附上邀請與連結，AI 只要用問句收尾，避免邀請重複兩次
+  const plan = partPlan(pat.flow, max).map((x, i, a) => (i === a.length - 1 && e.cta ? x.replace(' → 一句低門檻邀請，以 👇 結尾', '（用問句收尾就好，不要自己寫邀請或「領取＿＿」，系統會自動附上）') : x));
   const regulated = REGULATED_INDUSTRIES.includes(brand.industry);
   const finance = regulated || /借|貸|資金|理財|財務|金融|錢/.test(`${brand.industry}${brand.description}${s.services}`);
   const banned = jsonArr(s.banned_words);
@@ -157,7 +158,7 @@ export function buildVoicePrompt(brand: Brand, s: Settings, o: GenOpts): string 
     '# 必守規則',
     `1. 剛好寫 ${max} 則：第 1 則 2～4 行，第一行就要有衝突、反問、反常識結論或具體數字（不要慢慢鋪陳場景），只丟問題不給答案；其他每則 3～8 行、只講一個重點。`,
     '2. 排版：每行 15～18 個字，只在標點或 emoji 後面換行，絕不在一句話中間換行；一個位置只放一個標點（不要「，。」）；段落之間空一行，不用「-」分隔。',
-    '3. 自然、像真人講話：「不是＿＿，而是＿＿」整串最多一次；不要「結果？」「答案很簡單：」這種自問自答；挑釁詞（別傻了、醒醒吧、錯！）整串最多一個。',
+    '3. 自然、像真人講話：「不是＿＿，而是＿＿」整串最多一次；不要「結果？」「答案很簡單：」這種自問自答；挑釁詞（別傻了、醒醒吧、錯！）整串最多一個；不要每一則都用 emoji 開頭；「👇」只放在最後一則的最後；不要假急迫（倒數、只剩幾天、名額有限）。',
     '4. 一律繁體中文，不加 hashtag，不寫網址或 LINE ID；邀請句只寫「領取＿＿」，不要寫「點主頁」「看留言」「點連結」，系統會自動附上連結。',
     o.pattern !== 'A' && /乞討/.test(o.voice ?? '') ? '5. 這篇不要用「乞討」和「商業談判」這組比喻（那是另一種寫法專用的），換成這次主題自己的對比。' : null,
     banned.length ? `・禁用詞（一個字都不能出現）：${banned.join('、')}` : null,
