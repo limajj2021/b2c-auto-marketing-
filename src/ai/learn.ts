@@ -82,16 +82,17 @@ const VOICE_SCHEMA = { type: 'object', properties: { voice: { type: 'string' } }
  * 只借用 SnakeSponsor 學到的「格式與寫法維度」，內容一律依這個品牌的產業與讀者寫，不帶入其他品牌的用詞。失敗就回傳空字串（沿用舊版 prompt）。
  */
 export async function ensureVoice(env: Env, brand: Brand, s: Settings, now = new Date()): Promise<string> {
-  if (!brand.description?.trim() && !s.services?.trim()) return '';
   const rows = (await env.DB.prepare(
     `SELECT p.content,m.views FROM posts p JOIN post_metrics m ON m.post_id=p.id WHERE p.brand_id=? AND p.status='published' ORDER BY m.views DESC LIMIT 40`,
   ).bind(brand.id).all<{ content: string; views: number }>()).results;
+  // 品牌資料空白時，至少要有 4 篇自己發過的貼文可以歸納
+  if (!brand.description?.trim() && !s.services?.trim() && rows.length < 4) return '';
   const head = (r: { content: string; views: number }) => `・曝光 ${r.views}｜${String(r.content).split('\n').filter(Boolean).slice(0, 2).join(' ').slice(0, 50)}`;
   const prompt = `你是 Threads 內容策略顧問。請替下面這個品牌寫一份「寫作風格指南」，之後 AI 每次幫它寫 Threads 串文都會照著寫。
 
 # 品牌
 名稱：${brand.name}
-介紹：${brand.description}
+介紹：${brand.description || '（沒有填，請從下面的貼文判斷這個品牌在做什麼）'}
 服務：${s.services}
 讀者：${s.audience}
 語氣偏好：${s.content_tone}
@@ -113,7 +114,8 @@ ${rows.length >= 4 ? '3. 參考上面曝光高的貼文開頭有什麼共通點�
 只輸出 JSON：{"voice":"指南全文（用 \\n 換行）"}`;
   try {
     const r = await aiCall(env, { prompt, maxTokens: 1500, kind: 'learn', temperature: 0.4, schema: VOICE_SCHEMA }, now);
-    const voice = String(JSON.parse(r.raw.replace(/^```(?:json)?|```$/g, '').trim())?.voice ?? '').trim().slice(0, 1500);
+    // AI 有時會把標題後面的說明一起抄進來（【讀者】他們是誰…），只留標題
+    const voice = String(JSON.parse(r.raw.replace(/^```(?:json)?|```$/g, '').trim())?.voice ?? '').trim().replace(/^(【[^】]+】)[^\n]*(?=\n)/gm, '$1').slice(0, 1500);
     await env.DB.prepare(`INSERT INTO ai_generations(brand_id,provider,model,prompt_version,input_tokens,output_tokens,status,result,created_at) VALUES(?,?,?,?,?,?,?,?,?)`)
       .bind(brand.id, r.provider, r.model, 'voice', r.inT, r.outT, voice ? 'ok' : 'failed', voice || null, iso(now)).run();
     if (!/【語氣】/.test(voice)) return '';
