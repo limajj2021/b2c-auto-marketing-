@@ -334,6 +334,23 @@ export function mergeShortLines(lines: string[]): string[] {
 }
 
 /**
+ * 存檔前的機械修正（不靠 AI 自己遵守）：
+ * 1. 同一句話（8 字以上）出現在好幾則：只留最後一次（例如每則結尾都重複「透過 LINE 聯繫…」）
+ * 2. 「👇」只能在最後一則：其他則行尾的 👇 拿掉，只有 👇 的行整行刪掉
+ */
+export function dedupeParts(parts: string[]): string[] {
+  const norm = (l: string) => l.replace(/[\s👇]/gu, '');
+  const lastAt = new Map<string, number>();
+  parts.forEach((p, i) => p.split('\n').forEach((l) => { const k = norm(l); if ([...k].length >= 8) lastAt.set(k, i); }));
+  return parts.map((p, i) => {
+    const last = i === parts.length - 1;
+    const lines = p.split('\n').filter((l) => { const k = norm(l); return !([...k].length >= 8 && lastAt.get(k)! > i); })
+      .map((l) => (last ? l : l.replace(/\s*👇\s*$/u, ''))).filter((l, j, arr) => last || l.trim() || (j > 0 && arr[j - 1].trim()));
+    return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  }).filter(Boolean);
+}
+
+/**
  * 則數超過上限時：把相鄰、合起來最短的兩則併成一則，直到符合上限（內容一句都不丟，結尾的結論與邀請也保留）。
  * 第一則是鉤子，不跟後面合併；只有上限是 1 時才全部合成一則。
  */
@@ -467,7 +484,7 @@ export async function generateThread(env: Env, o: GenOpts = {}, now = new Date()
     if (!raw.trim()) throw new Error('AI 回傳空內容');
     if (!wellFormed(raw, max === 1 ? 1 : Math.min(2, min))) throw new Error('AI 回傳的格式不正確（重試後仍失敗），稍後再試');
     const e = effective(o.account ?? null, s);
-    const parts = appendCta(fitParts(parseParts(raw).map(tidyPart).filter(Boolean), max), e.cta, postLink(s));
+    const parts = appendCta(dedupeParts(fitParts(parseParts(raw).map(tidyPart).filter(Boolean), max)), e.cta, postLink(s));
     const id = await record('ok', JSON.stringify(parts), null, inT, outT);
     // v4：開頭是慢鋪陳，或跟同品牌最近的開頭太像（含其他帳號）→ 帶著原因重寫一次
     if (variant === 'v4' && !o.fix?.length && budget === 'ok') { // Claude 額度吃緊時不重寫

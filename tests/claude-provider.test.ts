@@ -127,3 +127,13 @@ describe('industry voice for every brand', () => {
     expect(p).not.toContain('乞討'); expect(PATTERNS.A.flow).not.toContain('乞討');
   });
 });
+
+describe('mechanical cleanup', () => {
+  it('drops a sentence repeated across parts and keeps 👇 only in the last part', async () => {
+    const { dedupeParts } = await import('../src/ai/gemini');
+    const rep = '透過 LINE 聯繫安流，線上評估讓資金安排更清楚。';
+    const r = dedupeParts([`第一則內容，\n\n${rep}\n👇`, `第二則內容？👇\n\n${rep}\n👇`, `最後一則？\n${rep}\n👇`]);
+    expect(r[0]).toBe('第一則內容，'); expect(r[1]).toBe('第二則內容？');
+    expect(r[2]).toContain(rep); expect(r[2]).toContain('👇');
+  });
+});
