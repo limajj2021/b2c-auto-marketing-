@@ -13,7 +13,7 @@ import { renewLineTokenIfNeeded } from '../line/token';
 import { syncLineFollowers } from '../line/insights';
 import { logEvent } from '../log';
 import { collectHistory, ideate } from '../ai/ideate';
-import { nightlyLearn } from '../ai/learn';
+import { ensureVoice, getVoice, nightlyLearn } from '../ai/learn';
 
 const MAX_PUBLISH_ATTEMPTS = 3;
 /** 發一則大約要用的請求數（建立＋發布＋2 次寫入，再加重試的餘裕） */
@@ -65,6 +65,12 @@ export async function runCron(env: Env, now = new Date()): Promise<void> {
   if (auto) await step('generate', () => ensureSlots(env, now));
   await step('insights', () => refreshInsights(env, now));
   if (auto) await step('learn', async () => { await nightlyLearn(env, now); });
+  // 還沒有產業寫作指南的品牌：建立一次（失敗的話 6 小時後再試）
+  if (auto) await step('voice', async () => {
+    if (await getVoice(env, brand.id)) return;
+    const tried = await env.DB.prepare(`SELECT 1 FROM ai_generations WHERE brand_id=? AND prompt_version='voice' AND created_at>?`).bind(brand.id, new Date(now.getTime() - 6 * 3600000).toISOString()).first();
+    if (!tried && canAfford(env, 8)) await ensureVoice(env, brand, s, now);
+  });
   await step('backtest', () => runBacktest(env, now));
 }
 

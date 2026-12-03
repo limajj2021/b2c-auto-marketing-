@@ -109,3 +109,21 @@ describe('v5 fixes from batch 4', () => {
     expect(buildPrompt(b, s, { variant: 'v4', voice: 'v', brag: true })).toContain('自述：200 萬');
   });
 });
+
+describe('industry voice for every brand', () => {
+  it('builds a per-brand voice from its own data, and v5 keeps industry rules (banned words, finance) without SnakeSponsor wording', async () => {
+    const { ensureVoice, getVoice } = await import('../src/ai/learn');
+    const { buildPrompt, PATTERNS } = await import('../src/ai/gemini');
+    const env: any = await makeEnv();
+    let body = '';
+    const m = mockFetch((_u, i) => { body = String(i?.body); return jres({ candidates: [{ content: { parts: [{ text: JSON.stringify({ voice: '【讀者】小資上班族\n【語氣】像懂錢的朋友' }) }] } }] }); }); restore = m.restore;
+    const brand: any = { id: 'b1', name: '安流', industry: 'general', description: '資金流動夥伴', timezone: 'Asia/Taipei' };
+    const s: any = { services: '資金規劃', audience: '上班族', content_tone: '親切', banned_words: '["保證過件"]', fact_bank: '', thread_min: 4, thread_max: 7, content_topics: '[]' };
+    expect(await ensureVoice(env, brand, s)).toContain('【語氣】');
+    expect(body).toContain('依這個品牌的產業與讀者來寫');
+    expect(await getVoice(env, 'b1')).toContain('懂錢的朋友');
+    const p = buildPrompt(brand, s, { variant: 'v4', voice: await getVoice(env, 'b1'), pattern: 'A' });
+    expect(p).toContain('保證過件'); expect(p).toContain('本品牌與金錢相關');
+    expect(p).not.toContain('乞討'); expect(PATTERNS.A.flow).not.toContain('乞討');
+  });
+});

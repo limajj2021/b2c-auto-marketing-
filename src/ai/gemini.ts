@@ -69,7 +69,7 @@ function reachRules(o: GenOpts, finance: boolean): string[] {
  * 熱門事件（D）與長文議題（L）需要即時新聞或不同版面，不放進自動發文。
  */
 export const PATTERNS = {
-  A: { name: '文化對比', needs: false, flow: '「為什麼 A 做 X 像『乞討』，B 做 X 像『創業』？」→ 痛點場景 →「破局關鍵：邏輯完全不同」→ A 思維（👉 結果）→ B 思維（👉 結果）→「醒醒吧」→ CTA' },
+  A: { name: '文化對比', needs: false, flow: '「為什麼有人做＿＿像在＿＿，有人做同一件事卻像在＿＿？」（兩個對比詞依這個產業自己想）→ 痛點場景 →「破局關鍵：邏輯完全不同」→ A 思維（👉 結果）→ B 思維（👉 結果）→「醒醒吧」→ CTA' },
   B: { name: '業內引言', needs: true, flow: '開頭引用「可引用數據」中的一句業內引言（必須原文、註明來源）→ 下一則揭曉關鍵詞 → 重新定義（不是 X 而是 Y）→ 1️⃣2️⃣3️⃣ 三層 → 🧭 反問讀者 → CTA' },
   C: { name: '荒謬場景', needs: false, flow: '「花了＿＿做了＿＿，結果卻還＿＿？這不是＿＿問題，真相是：」→「觀念落伍」→ 證據（有數據用數據，沒有就用案例或邏輯）→「想像一下：」before→after ×3 → 三贏 →「這就是我們在做的事」' },
   E: { name: '成功案例', needs: true, flow: '「從 0 到＿＿」（數字只能來自可引用數據）→ 原本窘境 →「👉 這就是大多數人的現實」→ 我們先問一個關鍵問題 → ✔️ 三步拆解 → 結果數字 →「你以為靠關係？其實靠策略」' },
@@ -78,7 +78,7 @@ export const PATTERNS = {
   H: { name: '反常識金句', needs: false, flow: '「最好的＿＿？不是＿＿，是＿＿」→「很多人覺得狂，其實真相是⋯」→ 證據（有數據用數據，沒有就用案例或邏輯）→ 回應反對意見 → CTA' },
   I: { name: '只在乎三件事', needs: false, flow: '「🔍＿＿其實只在乎三件事：不是＿＿、不是＿＿……而是⋯」→ 1️⃣2️⃣3️⃣ 用讀者的內心問句當小標 → 📩 CTA' },
   J: { name: '揭弊', needs: false, flow: '「別再被假＿＿騙了」→ 付出 vs 回報的落差（具體數字只能來自可引用數據，沒有就用具體場景）→ 排比「所謂＿＿，變成＿＿」×3 → 戳破讀者自我設限 → 我們要建的新做法 → CTA' },
-  K: { name: '錢從哪來', needs: false, flow: '「＿＿的錢從哪來？」→ 熱鬧畫面讓讀者代入 →「答案很簡單，也很驚人：」→ 拆解收入或成本來源（用邏輯推演）→ 拉回讀者也能用' },
+  K: { name: '錢從哪來', needs: false, flow: '「＿＿的錢從哪來？」→ 熱鬧畫面讓讀者代入 → 用一句話揭曉答案 → 拆解收入或成本來源（用邏輯推演）→ 拉回讀者也能用' },
   /** 來源：Kallaway「Illusion of Novelty」（讓無聊題材變得讓人上癮）。改寫：「新」必須是真的（新角度、新發現的細節），不可把舊東西說成新的；時效只在真的有理由時用 */
   N: { name: '新鮮感揭露', needs: false, flow: '新揭露＋好處：讀者很熟悉的一件事，其實有個地方變了或被忽略了（必須是真的新角度），而且直接連到讀者想要的結果 → 對比：「你以為＿＿，但現在＿＿」，拉出舊觀念跟新做法的落差 → 貼近讀者的證據：一個讀者能代入的具體情境或案例（數字只用可引用數據，否則寫成「假設」）→ （真的有時效才寫）為什麼現在就該知道 → 篤定地講完觀點，不要一直加但書；語氣像在分享內行人才知道的事，不是叫賣' },
 } as const;
@@ -134,6 +134,9 @@ export function buildVoicePrompt(brand: Brand, s: Settings, o: GenOpts): string 
   const facts = s.fact_bank?.trim() || '';
   const pat = PATTERNS[o.pattern ?? 'C'];
   const plan = partPlan(pat.flow, max);
+  const regulated = REGULATED_INDUSTRIES.includes(brand.industry);
+  const finance = regulated || /借|貸|資金|理財|財務|金融|錢/.test(`${brand.industry}${brand.description}${s.services}`);
+  const banned = jsonArr(s.banned_words);
   return [
     `你是「${brand.name}」的 Threads 小編${e.persona ? `（人設：${e.persona}）` : ''}。請用這個品牌官方帳號的口吻，寫一串 ${max} 則的 Threads 串文。`,
     '',
@@ -152,11 +155,15 @@ export function buildVoicePrompt(brand: Brand, s: Settings, o: GenOpts): string 
     `（大綱只是方向：「＿＿」換成這次主題的具體內容，「」裡的句子是示意，一律換成自己的話，不要照抄。這篇的開頭角度：${o.angle ?? OPENING_ANGLES[0]}）`,
     '',
     '# 必守規則',
-    `1. 剛好寫 ${max} 則：第 1 則 2～4 行，只丟問題或衝突、不給答案；其他每則 3～8 行、只講一個重點。`,
+    `1. 剛好寫 ${max} 則：第 1 則 2～4 行，第一行就要有衝突、反問、反常識結論或具體數字（不要慢慢鋪陳場景），只丟問題不給答案；其他每則 3～8 行、只講一個重點。`,
     '2. 排版：每行 15～18 個字，只在標點或 emoji 後面換行，絕不在一句話中間換行；一個位置只放一個標點（不要「，。」）；段落之間空一行，不用「-」分隔。',
     '3. 自然、像真人講話：「不是＿＿，而是＿＿」整串最多一次；不要「結果？」「答案很簡單：」這種自問自答；挑釁詞（別傻了、醒醒吧、錯！）整串最多一個。',
     '4. 一律繁體中文，不加 hashtag，不寫網址或 LINE ID；邀請句只寫「領取＿＿」，不要寫「點主頁」「看留言」「點連結」，系統會自動附上連結。',
-    o.pattern !== 'A' ? '5. 這篇不要用「乞討」和「商業談判」這組比喻（那是另一種寫法專用的），換成這次主題自己的對比。' : null,
+    o.pattern !== 'A' && /乞討/.test(o.voice ?? '') ? '5. 這篇不要用「乞討」和「商業談判」這組比喻（那是另一種寫法專用的），換成這次主題自己的對比。' : null,
+    banned.length ? `・禁用詞（一個字都不能出現）：${banned.join('、')}` : null,
+    finance ? `・本品牌與金錢相關：第一、二則不要出現這些字：${SENSITIVE_HOOK.join('、')}；改講生活裡跟錢有關的處境，服務留到最後一則再輕帶。` : null,
+    regulated ? '・本業務受金融法規監管：只提供一般知識與諮詢邀請，不得提及任何利率、成數、額度或核貸可能性。' : null,
+    '・不要用「保證」「零風險」「穩賺」這類誇大或絕對的說法；不要留【待補】之類要人補的空格。',
     // 行銷 Skills：鉤子、AI 語感、邀請已由風格指南與第 3 條涵蓋，這裡只補其他用得到的
     skillText(pickSkills('write', brand, s).filter((k) => !['hooks', 'ai_tells', 'persuasion'].includes(k))),
     o.learnings?.length ? `6. 最近成效數據歸納的寫法（優先照做）：${o.learnings.join('；')}` : null,
@@ -378,7 +385,7 @@ export function appendCta(parts: string[], cta: string, url: string): string[] {
 async function checkQuota(env: Env, brand: Brand, s: Settings, now: Date): Promise<void> {
   const dayStart = zonedToUtc(localDate(now, brand.timezone), '00:00', brand.timezone).toISOString();
   // 只算成功的生成：Gemini 忙碌時的失敗呼叫不花 token，也不該吃掉當天額度
-  const day = await env.DB.prepare(`SELECT COUNT(*) c FROM ai_generations WHERE brand_id=? AND created_at>=? AND status='ok' AND prompt_version<>'learn'`).bind(brand.id, dayStart).first<{ c: number }>();
+  const day = await env.DB.prepare(`SELECT COUNT(*) c FROM ai_generations WHERE brand_id=? AND created_at>=? AND status='ok' AND prompt_version NOT IN ('learn','voice')`).bind(brand.id, dayStart).first<{ c: number }>();
   if ((day?.c ?? 0) >= s.daily_gen_limit) throw new QuotaError('每日生成次數已達上限');
   const monthStart = `${localDate(now, brand.timezone).slice(0, 7)}-01T00:00:00.000Z`;
   const tok = await env.DB.prepare('SELECT COALESCE(SUM(input_tokens+output_tokens),0) t FROM ai_generations WHERE brand_id=? AND created_at>=?').bind(brand.id, monthStart).first<{ t: number }>();
@@ -437,6 +444,7 @@ export async function generateThread(env: Env, o: GenOpts = {}, now = new Date()
   }
   const pattern = o.pattern ?? pickPattern(!!s.fact_bank?.trim(), last?.v?.split(':')[1]);
   if (variant === 'v4' && !o.learnings) o = { ...o, learnings: await getLearnings(env, brand.id) };
+  // 每個品牌自己的產業寫作指南（由排程 ensureVoice 建立，見 scheduler）；還沒有就用舊版 prompt
   if (variant === 'v4' && o.voice === undefined) o = { ...o, voice: await getVoice(env, brand.id) };
   if (o.voice && o.brag === undefined) o = { ...o, brag: Math.random() < 0.34 };
   o = { ...o, pattern, variant, angle: o.angle ?? OPENING_ANGLES[Math.floor(Math.random() * OPENING_ANGLES.length)] };

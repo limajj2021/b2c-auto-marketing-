@@ -4,7 +4,7 @@
 import { BudgetError, canAfford } from '../budget';
 import { getBrand, getSettings } from '../db';
 import { logEvent } from '../log';
-import type { Env } from '../types';
+import type { Brand, Env, Settings } from '../types';
 import { iso, localDate, zonedToUtc } from '../util/time';
 import { TransientGenError } from './gemini';
 import { aiCall, pickProvider } from './provider';
@@ -73,6 +73,61 @@ ${prev.length ? `\n# 上一次的建議（數據不支持就推翻，有效就�
 export async function getVoice(env: Env, brandId: string): Promise<string> {
   const r = await env.DB.prepare('SELECT voice FROM brand_learnings WHERE brand_id=?').bind(brandId).first<{ voice: string | null }>().catch(() => null);
   return (r?.voice ?? '').trim();
+}
+
+const VOICE_SCHEMA = { type: 'object', properties: { voice: { type: 'string' } }, required: ['voice'], additionalProperties: false };
+
+/**
+ * 沒有寫作風格指南的品牌：用品牌資料＋自己過去表現最好與最差的貼文開頭，請 AI 歸納一份「這個產業」的寫作指南，存起來重用。
+ * 只借用 SnakeSponsor 學到的「格式與寫法維度」，內容一律依這個品牌的產業與讀者寫，不帶入其他品牌的用詞。失敗就回傳空字串（沿用舊版 prompt）。
+ */
+export async function ensureVoice(env: Env, brand: Brand, s: Settings, now = new Date()): Promise<string> {
+  if (!brand.description?.trim() && !s.services?.trim()) return '';
+  const rows = (await env.DB.prepare(
+    `SELECT p.content,m.views FROM posts p JOIN post_metrics m ON m.post_id=p.id WHERE p.brand_id=? AND p.status='published' ORDER BY m.views DESC LIMIT 40`,
+  ).bind(brand.id).all<{ content: string; views: number }>()).results;
+  const head = (r: { content: string; views: number }) => `・曝光 ${r.views}｜${String(r.content).split('\n').filter(Boolean).slice(0, 2).join(' ').slice(0, 50)}`;
+  const prompt = `你是 Threads 內容策略顧問。請替下面這個品牌寫一份「寫作風格指南」，之後 AI 每次幫它寫 Threads 串文都會照著寫。
+
+# 品牌
+名稱：${brand.name}
+介紹：${brand.description}
+服務：${s.services}
+讀者：${s.audience}
+語氣偏好：${s.content_tone}
+${rows.length >= 4 ? `\n# 這個品牌自己發過的貼文（曝光高到低，只看開頭）\n${rows.slice(0, 6).map(head).join('\n')}\n…\n${rows.slice(-4).map(head).join('\n')}\n` : ''}
+# 要求
+1. 依這個品牌的產業與讀者來寫，用詞、例子、讀者的處境都要是這個產業的；不要寫成其他產業。
+2. 用下面這些標題，每項 1～3 句、要具體到能直接照做：
+【讀者】他們是誰、正卡在什麼處境
+【語氣】像誰在講話、怎麼稱呼讀者與自己
+【開頭鉤子】這個產業適合的 3～4 種第一行寫法（衝突、反問、反常識、具體數字），附方向但不要寫完整句子
+【敘事邏輯】一串文從頭到尾怎麼推進
+【用字】這個產業讀者熟悉的 6～10 個詞
+【排版】每則 3～8 行、一行一個子句、段落空一行、emoji 只當段落標記
+【產品置入】服務只在最後一兩則出現、怎麼帶
+【結尾】一句讀者答得出來的問句＋低門檻邀請，以 👇 結尾
+【不要寫】這個產業容易寫壞的 3～4 種寫法（含誇大、保證、AI 腔）
+${rows.length >= 4 ? '3. 參考上面曝光高的貼文開頭有什麼共通點，寫進【開頭鉤子】；曝光低的寫法放進【不要寫】。' : ''}
+4. 全文繁體中文，600 字以內，不要編造品牌沒提供的數字或實績。
+只輸出 JSON：{"voice":"指南全文（用 \\n 換行）"}`;
+  try {
+    const r = await aiCall(env, { prompt, maxTokens: 1500, kind: 'learn', temperature: 0.4, schema: VOICE_SCHEMA }, now);
+    const voice = String(JSON.parse(r.raw.replace(/^```(?:json)?|```$/g, '').trim())?.voice ?? '').trim().slice(0, 1500);
+    await env.DB.prepare(`INSERT INTO ai_generations(brand_id,provider,model,prompt_version,input_tokens,output_tokens,status,result,created_at) VALUES(?,?,?,?,?,?,?,?,?)`)
+      .bind(brand.id, r.provider, r.model, 'voice', r.inT, r.outT, voice ? 'ok' : 'failed', voice || null, iso(now)).run();
+    if (!/【語氣】/.test(voice)) return '';
+    await env.DB.prepare(`INSERT INTO brand_learnings(brand_id,notes,voice,updated_at) VALUES(?,?,?,?) ON CONFLICT(brand_id) DO UPDATE SET voice=excluded.voice`)
+      .bind(brand.id, '[]', voice, iso(now)).run();
+    await logEvent(env, brand.id, 'info', 'brand_voice', '已依品牌資料與過去貼文建立寫作風格指南（之後每次寫文章都會套用）');
+    return voice;
+  } catch (e) {
+    if (e instanceof BudgetError) throw e;
+    // 記一筆失敗，排程 6 小時內不再重試
+    await env.DB.prepare(`INSERT INTO ai_generations(brand_id,provider,model,prompt_version,status,error_message,created_at) VALUES(?,?,?,?,?,?,?)`)
+      .bind(brand.id, 'gemini', env.GEMINI_MODEL || 'gemini-3.5-flash-lite', 'voice', 'failed', String((e as Error).message).slice(0, 200), iso(now)).run().catch(() => {});
+    return '';
+  }
 }
 
 export async function getLearnings(env: Env, brandId: string): Promise<string[]> {
