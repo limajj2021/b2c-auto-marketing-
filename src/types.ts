@@ -79,6 +79,8 @@ export interface Settings {
   auto_fresh_enabled: number;
   overdue_publish: number;
   nightly_learn: number;
+  /** 這個品牌寫文章用的 Gemini 模型；空白用系統預設 */
+  ai_model?: string | null;
   line_auto_reply_enabled: number;
   daily_gen_limit: number;
   monthly_token_limit: number;

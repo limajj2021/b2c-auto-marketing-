@@ -137,3 +137,14 @@ describe('mechanical cleanup', () => {
     expect(r[2]).toContain(rep); expect(r[2]).toContain('👇');
   });
 });
+
+describe('per-brand model', () => {
+  it('uses the brand ai_model for writing when set', async () => {
+    const env: any = await makeEnv();
+    await env.DB.prepare(`UPDATE brand_settings SET ai_model='gemini-3.5-flash'`).run();
+    const urls: string[] = [];
+    const m = mockFetch((u) => { urls.push(u); return jres({ candidates: [{ content: { parts: [{ text: JSON.stringify({ parts: ['新進同事薪水比你高？', '結尾？'] }) }] } }] }); }); restore = m.restore;
+    await generateThread(env, {}, NOW);
+    expect(urls[0]).toContain('/models/gemini-3.5-flash:generateContent');
+  });
+});

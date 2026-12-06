@@ -477,7 +477,7 @@ export async function generateThread(env: Env, o: GenOpts = {}, now = new Date()
   try {
     // 模型：有 Claude 金鑰用 Claude（結構化輸出，格式不會壞）；否則 Gemini（忙碌時換備援模型，再忙由排程稍後重試）
     const prompt = buildPrompt(brand, s, o);
-    const call = async () => { const r = await aiCall(env, { prompt, maxTokens: 3000, kind: 'write', schema: THREAD_SCHEMA, model: o.model }, now); usedModel = r.model; provider = r.provider; budget = r.budget; inT += r.inT; outT += r.outT; return r.raw; };
+    const call = async () => { const r = await aiCall(env, { prompt, maxTokens: 3000, kind: 'write', schema: THREAD_SCHEMA, model: o.model || s.ai_model || undefined }, now); usedModel = r.model; provider = r.provider; budget = r.budget; inT += r.inT; outT += r.outT; return r.raw; };
     let raw = await call();
     // 格式壞掉（JSON 沒寫好、整串塞成一則）：自動再寫一次；Claude 額度吃緊時不重寫
     if (!wellFormed(raw, max === 1 ? 1 : Math.min(2, min)) && budget === 'ok') raw = await call();
