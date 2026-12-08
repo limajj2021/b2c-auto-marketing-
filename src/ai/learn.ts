@@ -43,7 +43,8 @@ export function learnStats(posts: LearnPost[]) {
   return {
     posts: posts.length, avg_views: avg(posts),
     short_avg: avg(posts.filter((p) => p.parts <= 4)), long_avg: avg(posts.filter((p) => p.parts > 4)),
-    tags: [...byTag].map(([tag, xs]) => ({ tag, n: xs.length, avg: avg(xs) })).sort((a, b) => (b.avg ?? 0) - (a.avg ?? 0)).slice(0, 8),
+    // 少於 3 篇的標籤不給 AI 看，避免拿兩三篇的偶然當結論
+    tags: [...byTag].filter(([, xs]) => xs.length >= 3).map(([tag, xs]) => ({ tag, n: xs.length, avg: avg(xs) })).sort((a, b) => (b.avg ?? 0) - (a.avg ?? 0)).slice(0, 8),
   };
 }
 
@@ -168,7 +169,7 @@ export async function nightlyLearn(env: Env, now: Date): Promise<'skipped' | 'no
     const raw = r.raw, used = r.model, data = { usageMetadata: { promptTokenCount: r.inT, candidatesTokenCount: r.outT } };
     const notes = (JSON.parse(raw.replace(/^```(?:json)?|```$/g, '').trim())?.notes ?? []).map((x: unknown) => String(x).trim().slice(0, 80)).filter(Boolean)
       // 防呆：不能有禁用套話、@ 帳號或照抄用的引號句子
-      .filter((n: string) => !STOCK_OPENERS.some((w) => n.includes(w)) && !/@/.test(n) && !/[「『][^」』]{6,}[」』]開頭/.test(n)).slice(0, 5);
+      .filter((n: string) => !STOCK_OPENERS.some((w) => n.includes(w)) && !/[@#]/.test(n) && !/標籤/.test(n) && !/[「『][^」』]{6,}[」』]開頭/.test(n)).slice(0, 5);
     if (!notes.length) throw new Error('AI 沒有給出建議');
     await env.DB.prepare(`INSERT INTO ai_generations(brand_id,provider,model,prompt_version,input_tokens,output_tokens,status,result,duration_ms,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)`)
       .bind(brand.id, r.provider, used, 'learn', data?.usageMetadata?.promptTokenCount ?? 0, data?.usageMetadata?.candidatesTokenCount ?? 0, 'ok', JSON.stringify(notes), Date.now() - started, iso(now)).run();
