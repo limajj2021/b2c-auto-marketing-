@@ -14,6 +14,7 @@ import { syncLineFollowers } from '../line/insights';
 import { logEvent } from '../log';
 import { collectHistory, ideate } from '../ai/ideate';
 import { ensureVoice, getVoice, nightlyLearn } from '../ai/learn';
+import { syncComments } from './comments';
 
 const MAX_PUBLISH_ATTEMPTS = 3;
 /** 發一則大約要用的請求數（建立＋發布＋2 次寫入，再加重試的餘裕） */
@@ -64,6 +65,8 @@ export async function runCron(env: Env, now = new Date()): Promise<void> {
   }
   if (auto) await step('generate', () => ensureSlots(env, now));
   await step('insights', () => refreshInsights(env, now));
+  // 讀者留言：抓新留言、AI 擬回覆（自動回覆開啟時直接送出）
+  await step('comments', () => syncComments(env, now));
   if (auto) await step('learn', async () => { await nightlyLearn(env, now); });
   // 還沒有產業寫作指南的品牌：建立一次（失敗的話 6 小時後再試）
   if (auto) await step('voice', async () => {
@@ -225,12 +228,21 @@ export async function publishDue(env: Env, now: Date, humanOnly = false): Promis
   const accts = await listAccounts(env);
   if (!accts.length && s.threads_status === 'token_invalid') return;
   const due = await env.DB.prepare(
-    `SELECT p.id,p.parts,p.part_ids,p.content FROM posts p LEFT JOIN threads_accounts a ON a.id=p.account_id
+    `SELECT p.id,p.account_id,p.parts,p.part_ids,p.content FROM posts p LEFT JOIN threads_accounts a ON a.id=p.account_id
      WHERE p.brand_id=? AND p.status='scheduled' AND p.scheduled_at<=? AND (p.account_id IS NULL OR a.status='ok')
        AND (?=0 OR COALESCE(p.approved_by,'auto') NOT IN ('auto','overdue'))
      ORDER BY p.scheduled_at LIMIT 3`,
-  ).bind(brand.id, iso(now), humanOnly ? 1 : 0).all<{ id: number; parts: string | null; part_ids: string | null; content: string }>();
+  ).bind(brand.id, iso(now), humanOnly ? 1 : 0).all<{ id: number; account_id: number | null; parts: string | null; part_ids: string | null; content: string }>();
   for (const r of due.results) {
+    // 爆文後休息：這個帳號的下一篇往後延，只延後、不刪除（還沒開始發的才延，發到一半的串文照常接續）
+    if (r.account_id && !idsOf(r).length) {
+      const until = await viralRestUntil(env, r.account_id, r.id, now);
+      if (until) {
+        await env.DB.prepare(`UPDATE posts SET scheduled_at=?,updated_at=? WHERE id=? AND status='scheduled'`).bind(until.toISOString(), iso(now), r.id).run();
+        await logEvent(env, brand.id, 'info', 'viral', `貼文 #${r.id} 延到 ${until.toISOString()} 再發：同帳號上一篇正在爆，先讓它繼續擴散`, undefined, { throttleMinutes: 60 });
+        continue;
+      }
+    }
     // 每則 = 建立 + 發布 2 次對外呼叫 + 2 次寫入；另有搶佔、讀取、追蹤連結、憑證、收尾約 12 次。額度不夠就留到下一輪，不會發到一半
     // 長串文一輪的額度可能不夠：至少夠發幾則就開始，發不完的下一輪從斷點接續（每則都會記錄，不會重複發）
     const need = (partsOf(r).length - idsOf(r).length) * 4 + 12;
@@ -340,9 +352,12 @@ export async function refreshInsights(env: Env, now: Date): Promise<void> {
     `SELECT p.id,p.account_id,p.threads_post_id FROM posts p
        LEFT JOIN post_metrics m ON m.post_id=p.id LEFT JOIN threads_accounts a ON a.id=p.account_id
      WHERE p.brand_id=? AND p.status='published' AND p.threads_post_id IS NOT NULL AND p.published_at>=?
-       AND (m.fetched_at IS NULL OR m.fetched_at<?) AND (p.account_id IS NULL OR (a.status='ok' AND a.insights_status<>'no_permission'))
+       AND (m.fetched_at IS NULL OR m.fetched_at < CASE WHEN p.published_at>? THEN ? ELSE ? END)
+       AND (p.account_id IS NULL OR (a.status='ok' AND a.insights_status<>'no_permission'))
      ORDER BY COALESCE(m.fetched_at,'') LIMIT 5`,
-  ).bind(brand.id, new Date(now.getTime() - 14 * 86400000).toISOString(), new Date(now.getTime() - 6 * 3600000).toISOString())
+  // 發文 6 小時內每 30 分鐘讀一次（才抓得到正在爆的貼文），之後每 6 小時
+  ).bind(brand.id, new Date(now.getTime() - 14 * 86400000).toISOString(), new Date(now.getTime() - 6 * 3600000).toISOString(),
+    new Date(now.getTime() - 30 * 60000).toISOString(), new Date(now.getTime() - 6 * 3600000).toISOString())
     .all<{ id: number; account_id: number | null; threads_post_id: string }>()).results;
   for (const r of rows) {
     if (!canAfford(env, 4)) return;
@@ -359,7 +374,38 @@ export async function refreshInsights(env: Env, now: Date): Promise<void> {
       `INSERT INTO post_metrics(post_id,brand_id,views,likes,replies,reposts,quotes,shares,fetched_at) VALUES(?,?,?,?,?,?,?,?,?)
        ON CONFLICT(post_id) DO UPDATE SET views=excluded.views,likes=excluded.likes,replies=excluded.replies,reposts=excluded.reposts,quotes=excluded.quotes,shares=excluded.shares,fetched_at=excluded.fetched_at`,
     ).bind(r.id, brand.id, m.views ?? 0, m.likes ?? 0, m.replies ?? 0, m.reposts ?? 0, m.quotes ?? 0, m.shares ?? 0, iso(now)).run();
+    if (r.account_id) await detectViral(env, r.id, r.account_id, m.views ?? 0, now);
   }
+}
+
+/** 爆文後這個帳號休息多久才發下一篇（@darkseoking：24～48 小時，避免新文跟還在擴散的爆文互搶） */
+export const VIRAL_REST_HOURS = 36;
+const VIRAL_MIN_VIEWS = 50;
+
+/** 曝光 ≥ 這個帳號最近 10 篇中位數的 3 倍（且至少 50）就標記為爆文 */
+export async function detectViral(env: Env, postId: number, accountId: number, views: number, now: Date): Promise<boolean> {
+  const row = await env.DB.prepare('SELECT viral_at FROM posts WHERE id=?').bind(postId).first<{ viral_at: string | null }>();
+  if (!row || row.viral_at) return false;
+  const others = (await env.DB.prepare(
+    `SELECT m.views FROM posts p JOIN post_metrics m ON m.post_id=p.id WHERE p.account_id=? AND p.id<>? AND p.status='published' ORDER BY p.published_at DESC LIMIT 10`,
+  ).bind(accountId, postId).all<{ views: number }>()).results.map((x) => x.views ?? 0).sort((a, b) => a - b);
+  if (others.length < 3) return false;
+  const median = others[Math.floor(others.length / 2)];
+  if (views < Math.max(3 * median, VIRAL_MIN_VIEWS)) return false;
+  await env.DB.prepare('UPDATE posts SET viral_at=? WHERE id=? AND viral_at IS NULL').bind(iso(now), postId).run();
+  const a = await env.DB.prepare('SELECT brand_id,username FROM threads_accounts WHERE id=?').bind(accountId).first<{ brand_id: string; username: string }>();
+  await logEvent(env, a?.brand_id ?? null, 'info', 'viral', `@${a?.username ?? ''} 貼文 #${postId} 正在爆（曝光 ${views}，平常約 ${median}）：這個帳號先休息 ${VIRAL_REST_HOURS} 小時再發下一篇，請把這篇的每則留言都回覆並按讚`, { post_id: postId, views, median });
+  return true;
+}
+
+/** 這個帳號在休息期內就回傳可以發的時間（爆文發布時間 + 36 小時），否則 null */
+async function viralRestUntil(env: Env, accountId: number, postId: number, now: Date): Promise<Date | null> {
+  const v = await env.DB.prepare(
+    `SELECT published_at FROM posts WHERE account_id=? AND id<>? AND viral_at IS NOT NULL AND published_at>? ORDER BY published_at DESC LIMIT 1`,
+  ).bind(accountId, postId, new Date(now.getTime() - VIRAL_REST_HOURS * 3600000).toISOString()).first<{ published_at: string }>();
+  if (!v) return null;
+  const until = new Date(Date.parse(v.published_at) + VIRAL_REST_HOURS * 3600000);
+  return until > now ? until : null;
 }
 
 /**

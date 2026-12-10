@@ -5,6 +5,7 @@ import { BudgetError, budgeted } from '../budget';
 import { autoTag, normTopicTag } from '../threads/topic';
 import { publishNow } from '../threads/publishnow';
 import { batchSchedule } from '../threads/batch';
+import { sendCommentReply } from '../threads/comments';
 import { lineAddUrl, lineIdFromUrl } from '../line/links';
 import { buildTraffic } from '../attribution';
 import { audit, brandBySlug, forBrand, getBrand, getSettings, isMulti, jsonArr } from '../db';
@@ -235,6 +236,14 @@ add('GET', '/dashboard', 'admin', async ({ env, brandId }) => {
     // 今日曝光：各帳號今天的瀏覽數（Threads 帳號成效，約每 30 分鐘更新）
     views_today: (await env.DB.prepare('SELECT account_id,views,fetched_at FROM account_daily WHERE brand_id=? AND day=?').bind(brandId, localDate(new Date(), brand.timezone)).all<{ account_id: number; views: number; fetched_at: string }>()).results,
     views_no_permission: accts.filter((a) => a.status === 'ok' && (a as any).insights_status === 'no_permission').map((a) => ({ id: a.id, username: a.username })),
+    // 留言互動與爆文
+    auto_reply_comments: !!s.auto_reply_comments,
+    comments_pending: await n(`SELECT COUNT(*) c FROM comment_replies WHERE brand_id=? AND status IN ('pending','failed') AND COALESCE(draft,'')<>''`, brandId).catch(() => 0),
+    replies_no_permission: accts.filter((a) => a.status === 'ok' && (a as any).replies_status === 'no_permission').map((a) => ({ id: a.id, username: a.username })),
+    viral_recent: (await env.DB.prepare(
+      `SELECT p.id,p.account_id,a.username,m.views,p.viral_at,p.published_at FROM posts p LEFT JOIN threads_accounts a ON a.id=p.account_id LEFT JOIN post_metrics m ON m.post_id=p.id
+       WHERE p.brand_id=? AND p.viral_at IS NOT NULL AND p.published_at>? ORDER BY p.viral_at DESC LIMIT 5`,
+    ).bind(brandId, new Date(Date.now() - 72 * 3600000).toISOString()).all<any>().catch(() => ({ results: [] }))).results,
   });
 });
 
@@ -243,6 +252,7 @@ add('POST', '/pause', 'admin', async ({ env, req, actor, brandId }) => {
   const sets: string[] = []; const vals: unknown[] = [];
   if (typeof b.auto_post_enabled === 'boolean') { sets.push('auto_post_enabled=?'); vals.push(b.auto_post_enabled ? 1 : 0); }
   if (typeof b.auto_fresh_enabled === 'boolean') { sets.push('auto_fresh_enabled=?'); vals.push(b.auto_fresh_enabled ? 1 : 0); }
+  if (typeof b.auto_reply_comments === 'boolean') { sets.push('auto_reply_comments=?'); vals.push(b.auto_reply_comments ? 1 : 0); }
   if (typeof b.nightly_learn === 'boolean') { sets.push('nightly_learn=?'); vals.push(b.nightly_learn ? 1 : 0); }
   if (typeof b.overdue_publish === 'boolean') { sets.push('overdue_publish=?'); vals.push(b.overdue_publish ? 1 : 0); }
   if (typeof b.line_auto_reply_enabled === 'boolean') { sets.push('line_auto_reply_enabled=?'); vals.push(b.line_auto_reply_enabled ? 1 : 0); }
@@ -360,6 +370,27 @@ add('GET', '/posts', 'admin', async ({ env, brandId, url }) => {
      WHERE p.brand_id=? AND p.status<>'deleted' AND (? IS NULL OR p.status=?) ORDER BY COALESCE(p.scheduled_at,p.created_at) DESC LIMIT 150`,
   ).bind(brandId, st, st).all<any>();
   return json(rows.results.map((r) => ({ ...r, parts: partsOf(r), part_ids: r.part_ids ? JSON.parse(r.part_ids) : [] })));
+});
+
+// 留言互動：AI 擬好的回覆，一鍵送出或略過
+add('GET', '/comments', 'admin', async ({ env, brandId }) => {
+  const rows = await env.DB.prepare(
+    `SELECT c.id,c.account_id,a.username account,c.post_id,c.username,c.text,c.draft,c.status,c.error,c.commented_at,p.content post,p.viral_at
+       FROM comment_replies c LEFT JOIN threads_accounts a ON a.id=c.account_id LEFT JOIN posts p ON p.id=c.post_id
+      WHERE c.brand_id=? AND c.status IN ('pending','failed') AND COALESCE(c.draft,'')<>'' ORDER BY (p.viral_at IS NOT NULL) DESC, c.id DESC LIMIT 60`,
+  ).bind(brandId).all<any>();
+  return json(rows.results.map((r) => ({ ...r, post: String(r.post ?? '').split('\n').filter(Boolean)[0] ?? '' })));
+});
+add('POST', '/comments/(\\d+)/send', 'admin', async ({ env, req, m, actor, brandId }) => {
+  const b: any = await req.json().catch(() => ({}));
+  const r = await sendCommentReply(env, Number(m[1]), String(b.text ?? ''), actor.name);
+  if (!r.ok) return err(400, r.error ?? '送出失敗');
+  await audit(env, brandId, actor.name, 'comment_reply', m[1]);
+  return json({ ok: true });
+});
+add('POST', '/comments/(\\d+)/skip', 'admin', async ({ env, m, brandId }) => {
+  await env.DB.prepare(`UPDATE comment_replies SET status='skipped',updated_at=? WHERE id=? AND brand_id=? AND status IN ('pending','failed')`).bind(iso(), Number(m[1]), brandId).run();
+  return json({ ok: true });
 });
 
 add('POST', '/posts/generate', 'admin', async ({ env, req, actor, brandId }) => {

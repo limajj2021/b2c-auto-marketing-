@@ -103,7 +103,8 @@ describe('#8 cron reuses brand/settings within a workspace pass', () => {
     // 13：自動發文關閉的工作區也要多查 1 次「有沒有人工核准、待發布的貼文」，避免核准過的貼文永遠發不出去
     // 14：再加 1 次讀帳號清單，更新各帳號「今日曝光」
     // 15：再加 1 次查有沒有排隊中的 Prompt 回測
-    expect(peak).toBeLessThanOrEqual(15);
+    // 16：再加 1 次查有沒有要抓留言的貼文（留言互動）
+    expect(peak).toBeLessThanOrEqual(16);
   });
 });
 

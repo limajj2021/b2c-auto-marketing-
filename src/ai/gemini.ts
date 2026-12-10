@@ -18,7 +18,9 @@ export class QuotaError extends Error {}
 export interface GenResult { generationId: number; parts: string[]; issues: string[]; /** AI 為這篇挑的主題標籤 */ tag: string }
 /** autoPublish：全自動發文，寫完沒人會改，所以不能留空格給人補；fix：上一版沒過檢查的原因，這次要避開 */
 /** variant：底層 Prompt 版本（回測時可指定 v2／v3）；recent：同品牌最近發過或排好的開頭，避免各帳號寫出雷同的東西 */
-export interface GenOpts { topic?: string; account?: Account | null; rewriteOf?: string[]; pattern?: PatternKey; autoPublish?: boolean; fix?: string[]; variant?: 'v2' | 'v3' | 'v4'; recent?: string[]; angle?: string; learnings?: string[]; voice?: string; /** v5：這篇可不可以提自家實績數字（約三篇一次，避免行銷感太重） */ brag?: boolean; /** 指定 Gemini 模型（回測比較用） */ model?: string }
+export interface GenOpts { topic?: string; account?: Account | null; rewriteOf?: string[]; pattern?: PatternKey; autoPublish?: boolean; fix?: string[]; variant?: 'v2' | 'v3' | 'v4'; recent?: string[]; angle?: string; learnings?: string[]; voice?: string;
+  /** 這個帳號最近兩篇寫了什麼（連續兩篇不能同主題） */ lastTopics?: string[];
+  /** 這個帳號最近一篇爆文（爆文後下一篇要換角度，不可延續同主題） */ afterViral?: string; /** v5：這篇可不可以提自家實績數字（約三篇一次，避免行銷感太重） */ brag?: boolean; /** 指定 Gemini 模型（回測比較用） */ model?: string }
 
 /** 底層 Prompt 版本：寫進 ai_generations.prompt_version（格式 v2:套路代號），方便日後比較哪個套路成效好 */
 export const PROMPT_VERSION = 'v4';
@@ -34,13 +36,24 @@ export const SENSITIVE_HOOK = ['借錢', '借款', '貸款', '放款', '核貸',
 
 /** 開頭切入角度：每篇隨機指定一種，避免 AI 每篇都寫成同一個場景（回測發現會一直寫「週五晚上的咖啡廳」） */
 export const OPENING_ANGLES = [
-  '從一則大家都知道的時事、節日或季節切入', '從一句客戶或身邊人真的會說的話（引號）切入', '從一個反直覺的數字或比例切入（只能用可引用數據，沒有就用情境假設）',
+  '從一個跟本帳號主軸直接相關的近期變化或節日切入（跟主軸無關的熱門話題不要用）', '從一句客戶或身邊人真的會說的話（引號）切入', '從一個反直覺的數字或比例切入（只能用可引用數據，沒有就用情境假設）',
   '從一個具體物品切入（收據、合約、手機畫面、行事曆…自己挑）', '從兩種人的對比切入', '從一個常見誤解或流行說法切入，然後反駁',
   '從一段對話切入', '從一個時間點的倒數切入', '從一個職業或身分的日常切入', '從讀者會想留言反駁的一句話切入',
 ];
 
 /** v4：第一行不能是慢慢鋪陳的場景（v3 實測變成「每到＿＿的＿＿裡，總坐著＿＿」，曝光最差） */
 export const SLOW_OPENER = /^(每到|每當|每次到|每年|在[^，。？！]{1,14}裡|[^，。？！]{0,10}(午後|傍晚|深夜|清晨|下午|晚上)[^，。？！]{0,6}[，,])/u;
+
+/**
+ * 帳號層級的多樣性規則（依 @darkseoking 的實測心得：爆文後發高度相似的延伸文會被多樣性機制壓下去）：
+ * 連續兩篇不同主題；爆文後的下一篇要對同一群讀者換角度，只跟爆文弱相關。
+ */
+export function accountContext(o: Pick<GenOpts, 'lastTopics' | 'afterViral'>): string[] {
+  return [
+    o.lastTopics?.length ? `・這個帳號最近兩篇寫的是：${o.lastTopics.join('；')}。這篇要換一個主題與角度（同一群讀者、不同題目），不可以再寫同一件事。` : '',
+    o.afterViral ? `・這個帳號上一篇爆文寫的是：「${o.afterViral}」。這篇絕對不可以延續同主題或寫成延伸文；要對同一群讀者、換一個只跟它弱相關的角度。` : '',
+  ].filter(Boolean);
+}
 
 /** v3：比對自家帳號與高觸及帳號（SnakeSponsor）後加上的「觸及規則」 */
 function reachRules(o: GenOpts, finance: boolean): string[] {
@@ -52,7 +65,8 @@ function reachRules(o: GenOpts, finance: boolean): string[] {
     o.variant === 'v4' ? '・第一行禁止用慢慢鋪陳的句型：「每到＿＿」「每當＿＿」「在＿＿裡，」「＿＿的午後／傍晚／深夜／下午，」。讀者在動態牆上只看得到第一行，沒有張力就直接滑走。' : '',
     '・場景要自己想、而且每篇不同：不要用「手機跳出通知」「一張帳單擺在桌上」「週五晚上的咖啡廳」這種大家都用過的開場，也不要跟下面列出的最近開頭用同一個場景。',
     `・這篇的開頭切入角度：${o.angle ?? OPENING_ANGLES[0]}。`,
-    '・優先從讀者這陣子正在關注、大家都知道的事切入（節日、發薪日、購物節、新手機、熱門遊戲、演唱會、季節、社群上正在吵的話題），再轉到你的觀點；只用大家都知道的事實，不要編造新聞細節。',
+    '・只寫本帳號主軸（品牌服務與讀者處境）範圍內的題材，不寫日常文；時事、節日、熱門話題只有跟主軸直接相關才用，無關的熱門話題就算流量大也不要蹭（會打亂帳號定位，之後的貼文反而推不出去）。只用大家都知道的事實，不要編造新聞細節。',
+    ...accountContext(o),
     '・情境裡的金額、人數可以寫成「假設」「例如」的情境數字，但不能寫成統計結果或研究。',
     `・下列套話不能出現在第一則（模板只是骨架，換成你自己的說法）：${STOCK_OPENERS.join('、')}。`,
     '・第一則要能單獨被看懂、讓人想點開看下一則；不要只丟一個口號。',
@@ -168,6 +182,8 @@ export function buildVoicePrompt(brand: Brand, s: Settings, o: GenOpts): string 
     // 行銷 Skills：鉤子、AI 語感、邀請已由風格指南與第 3 條涵蓋，這裡只補其他用得到的
     skillText(pickSkills('write', brand, s).filter((k) => !['hooks', 'ai_tells', 'persuasion'].includes(k))),
     o.learnings?.length ? `6. 最近成效數據歸納的寫法（優先照做）：${o.learnings.join('；')}` : null,
+    '・定位：只寫品牌主軸範圍內的題材，不寫日常文；時事、節日、熱門話題只有跟主軸直接相關才用，無關的熱門話題不要蹭。',
+    ...accountContext(o),
     o.recent?.length ? `\n# 最近已經寫過的開頭（題材、場景、開頭都不能跟這些相似）\n${o.recent.slice(0, 12).map((h) => `・${h}`).join('\n')}` : null,
     o.fix?.length ? `\n# 上一版沒有通過，這次一定要改掉\n${o.fix.map((x) => `・${x}`).join('\n')}` : null,
     o.rewriteOf ? `\n# 改寫\n保留核心觀點，鉤子、切角、用字、例子都要不同。原文：\n${o.rewriteOf.map((p, i) => `(${i + 1}) ${p}`).join('\n')}` : null,
@@ -440,6 +456,20 @@ export async function geminiError(res: Response): Promise<Error> {
   return isBusy(res.status) ? new TransientGenError(msg) : new Error(msg);
 }
 
+/** 讀這個帳號最近兩篇的題材，以及 72 小時內的爆文（給 accountContext） */
+export async function loadAccountContext(env: Env, accountId: number, now: Date): Promise<Pick<GenOpts, 'lastTopics' | 'afterViral'>> {
+  const rows = (await env.DB.prepare(
+    `SELECT idea,topic_tag,content,viral_at FROM posts WHERE account_id=? AND content IS NOT NULL AND status IN ('published','scheduled','publishing','draft')
+     ORDER BY COALESCE(published_at,scheduled_at,created_at) DESC LIMIT 2`,
+  ).bind(accountId).all<{ idea: string | null; topic_tag: string | null; content: string; viral_at: string | null }>().catch(() => ({ results: [] as any[] }))).results;
+  const label = (r: { idea: string | null; topic_tag: string | null; content: string }) =>
+    r.idea || `${r.topic_tag ? `#${r.topic_tag} ` : ''}${String(r.content).split('\n').filter(Boolean)[0]?.slice(0, 40) ?? ''}`;
+  const viral = await env.DB.prepare(
+    `SELECT content FROM posts WHERE account_id=? AND viral_at IS NOT NULL AND viral_at>? ORDER BY viral_at DESC LIMIT 1`,
+  ).bind(accountId, new Date(now.getTime() - 72 * 3600000).toISOString()).first<{ content: string }>().catch(() => null);
+  return { lastTopics: rows.map(label).filter(Boolean), afterViral: viral ? String(viral.content).split('\n').filter(Boolean).slice(0, 2).join(' ').slice(0, 60) : undefined };
+}
+
 /** 串文輸出格式（Claude 結構化輸出用；Gemini 只靠 prompt 要求 JSON） */
 export const THREAD_SCHEMA = {
   type: 'object',
@@ -465,6 +495,7 @@ export async function generateThread(env: Env, o: GenOpts = {}, now = new Date()
   // 每個品牌自己的產業寫作指南（由排程 ensureVoice 建立，見 scheduler）；還沒有就用舊版 prompt
   if (variant === 'v4' && o.voice === undefined) o = { ...o, voice: await getVoice(env, brand.id) };
   if (o.voice && o.brag === undefined) o = { ...o, brag: Math.random() < 0.34 };
+  if (o.account && o.lastTopics === undefined) o = { ...o, ...(await loadAccountContext(env, o.account.id, now)) };
   o = { ...o, pattern, variant, angle: o.angle ?? OPENING_ANGLES[Math.floor(Math.random() * OPENING_ANGLES.length)] };
   const started = Date.now();
   let usedModel = '', provider = 'gemini', budget: BudgetState = 'ok';

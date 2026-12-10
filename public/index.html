@@ -234,6 +234,11 @@ async function homePage() {
   const noPerm = (d.views_no_permission || []).filter((a) => !ac || a.id === ac);
   const views = vrows.length ? vrows.reduce((n, r) => n + r.views, 0) : null;
   const vAt = vrows.map((r) => r.fetched_at).sort().pop();
+  // 爆文後保護與留言互動（@darkseoking 的五件事）
+  (d.viral_recent || []).filter((v) => !ac || v.account_id === ac).forEach((v) => todo.push({ dot: 'gold', t: `@${esc(v.username || '')} 這篇正在爆（曝光 ${nf(v.views || 0)}）`, s: '這個帳號先休息 36 小時再發下一篇；請到 Threads 把每則留言都按讚，回覆在「留言待回覆」一鍵送出', to: 'posts/comments' }));
+  if (d.comments_pending) todo.push({ dot: 'gold', t: `${d.comments_pending} 則留言待回覆`, s: 'AI 已依品牌語氣擬好回覆，確認後一鍵送出；也記得到 Threads 幫留言按讚', to: 'posts/comments' });
+  (d.replies_no_permission || []).filter((a) => !ac || a.id === ac).forEach((a) => todo.push({ dot: 'warn', t: `@${esc(a.username || '')} 讀不到留言`, s: '按「重新連結」一次就能開啟留言互動（設定與歷史都會保留）', to: 'settings/threads/' + a.id }));
+  if (d.auto_post_enabled || d.auto_fresh_enabled) todo.push({ dot: '', t: '發文前先測水溫', s: '今天先去同領域 2～3 篇熱門文底下留言，你的留言還有被推送，再發精心內容', to: 'posts/patrol' });
   noPerm.forEach((a) => todo.push({ dot: 'warn', t: `@${esc(a.username || '')} 看不到曝光數`, s: '系統每天會自動重新檢查一次，讀得到就會自動恢復；隔天還是這樣再按「重新連結」', to: 'settings/threads/' + a.id }));
   const pct = d.gen_limit ? d.gen_today / d.gen_limit : 0;
   if (pct >= 1) todo.push({ dot: 'warn', t: '今日 AI 生成額度已用完', s: '明天自動恢復；既有草稿不受影響', to: 'posts' });
@@ -252,6 +257,7 @@ async function homePage() {
     <section>${sec('自動化')}<div class="list">
       ${row({ go: false, title: '全自動發文', sub: d.auto_fresh_enabled ? '每個帳號每天 1 篇・AI 讀過去的貼文找沒寫過的題材，寫完直接發布' : '開啟後每天 1 篇，自己找不重複的題材、寫完直接發，不用進系統', end: sw('t0', d.auto_fresh_enabled, '全自動發文') })}
       ${row({ go: false, title: '自動發文', sub: d.auto_post_enabled ? '依排程自動生成並發布' : '已暫停 AI 生成；你核准的貼文仍會照時間發布', end: sw('t1', d.auto_post_enabled, '自動發文') })}
+      ${row({ go: false, title: '自動回覆留言', sub: d.auto_reply_comments ? 'AI 擬好回覆就直接送出' : '關閉：AI 擬好回覆放在「留言待回覆」，你確認後一鍵送出', end: sw('t5', d.auto_reply_comments, '自動回覆留言') })}
       ${row({ go: false, title: '每晚自動優化', sub: d.nightly_learn ? (d.learnings?.notes?.length ? `${rel(d.learnings.updated_at)}依成效更新：${esc(d.learnings.notes[0])}${d.learnings.notes.length > 1 ? `（共 ${d.learnings.notes.length} 條）` : ''}` : '每天凌晨看最近兩週的曝光，把有效的寫法套到隔天的貼文（只用一點點 AI 額度）') : '已關閉', end: sw('t4', d.nightly_learn, '每晚自動優化') })}
       ${row({ go: false, title: '審核逾時自動發布', sub: d.overdue_publish ? 'AI 排程寫好的草稿，到了預定時間還沒審核就自動發出，不錯過流量' : '已關閉：草稿一定要有人核准才會發', end: sw('t3', d.overdue_publish, '審核逾時自動發布') })}
       ${d.leads_enabled ? row({ go: false, title: 'LINE 自動接待', sub: d.line_auto_reply_enabled ? '自動回覆選單與 FAQ' : '已暫停', end: sw('t2', d.line_auto_reply_enabled, 'LINE 自動接待') }) : ''}</div></section>
@@ -271,7 +277,7 @@ async function homePage() {
     if (e.target.checked && !(await confirmSheet('開啟全自動發文？', '開啟', false, '每個帳號每天會自動發 1 篇。AI 會先讀過去的貼文，挑一個沒寫過的題材或觀點，寫完不經審核直接發布。沒通過檢查的會自動重寫，還是不行就跳過、隔天換題材，不會留草稿要你改。'))) { e.target.checked = false; return; }
     return flip('auto_fresh_enabled', '全自動發文')(e);
   };
-  $('#t1').onchange = flip('auto_post_enabled', '自動發文'); $('#t3').onchange = flip('overdue_publish', '審核逾時自動發布'); $('#t4').onchange = flip('nightly_learn', '每晚自動優化'); $('#t2')?.addEventListener('change', flip('line_auto_reply_enabled', 'LINE 自動接待'));
+  $('#t1').onchange = flip('auto_post_enabled', '自動發文'); $('#t3').onchange = flip('overdue_publish', '審核逾時自動發布'); $('#t4').onchange = flip('nightly_learn', '每晚自動優化'); $('#t5').onchange = flip('auto_reply_comments', '自動回覆留言'); $('#t2')?.addEventListener('change', flip('line_auto_reply_enabled', 'LINE 自動接待'));
 }
 
 let ACCTS = [];
@@ -495,6 +501,7 @@ function postCard(p, seg) {
 async function postsPage(r) {
   if (r.sub === 'settings') return postSettingsPage();
   if (r.sub === 'patrol') return patrolPage();
+  if (r.sub === 'comments') return commentsPage();
   const [all, st] = await Promise.all([api('GET', '/posts'), api('GET', '/settings'), loadAccounts()]); TZ = st.brand.timezone; TAG_DEFAULT = st.settings.topic_tag || st.settings.topic_tag_auto || '';
   const multi = ACCTS.length > 1, posts = curAcct() ? all.filter((p) => p.account_id === curAcct() || (p.account_id == null && curAcct() === ACCTS[0]?.id)) : all; // 沒指定帳號的貼文會用預設帳號（第一個）發
   const by = (k) => (a, b) => (Date.parse(a[k] || a.created_at || 0) || 0) - (Date.parse(b[k] || b.created_at || 0) || 0);
@@ -663,6 +670,23 @@ function manualSheet(p, parts) {
   });
 }
 /* ---------- 半自動海巡：在 Threads 找到別人的貼文 → 套用固定回覆範本 → 一鍵開啟 Threads 回覆 ---------- */
+/** 留言待回覆：AI 依品牌語氣擬好的回覆，確認或修改後一鍵送出 */
+async function commentsPage() {
+  const list = await api('GET', '/comments');
+  bar({ title: '留言待回覆', back: 'home' });
+  setView(`<p class="t-sub">跟留言者真實互動，Threads 會把你的下一篇優先推給他們。回覆改成你自己的話也可以；<b>按讚沒有自動功能，請到 Threads 幫每則留言按讚</b>。</p>
+    ${list.length ? list.map((c) => `<section class="list" style="padding:14px 16px;margin-top:12px" data-c="${c.id}">
+      <div class="t-sub">${c.viral_at ? '🔥 爆文・' : ''}@${esc(c.account || '')}｜${esc(c.post)}</div>
+      <div style="margin:8px 0"><b>@${esc(c.username || '讀者')}</b>：${esc(c.text)}</div>
+      ${area('cr' + c.id, c.draft, 'style="min-height:70px" maxlength="500"')}
+      ${c.status === 'failed' ? `<div class="note bad">上次送出失敗：${esc(c.error || '')}</div>` : ''}
+      <div class="actions" style="margin-top:10px"><button class="btn sm" data-send="${c.id}">送出回覆</button><button class="btn sec sm" data-skip="${c.id}">不回這則</button></div>
+    </section>`).join('') : empty('post', '目前沒有待回覆的留言', '發文後 24 小時內（爆文 72 小時內）每 30 分鐘會自動抓新留言、擬好回覆放在這裡。')}`);
+  const done = (b) => { const sec = b.closest('section'); if (sec) sec.hidden = true; };
+  $$('[data-send]').forEach((b) => b.onclick = (e) => act(e.currentTarget, async () => { await api('POST', `/comments/${b.dataset.send}/send`, { text: $('#cr' + b.dataset.send).value }); done(b); }, '已回覆'));
+  $$('[data-skip]').forEach((b) => b.onclick = (e) => act(e.currentTarget, async () => { await api('POST', `/comments/${b.dataset.skip}/skip`); done(b); }, '已略過'));
+}
+
 async function patrolPage() {
   const tpls = await api('GET', '/patrol/templates'), admin = me.role === 'admin';
   bar({ title: '海巡', back: 'posts', right: admin ? '<button class="btn sm" id="ptnew">新增範本</button>' : '' });

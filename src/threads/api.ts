@@ -41,6 +41,18 @@ export async function createContainer(c: Cred, text: string, replyTo?: string, t
 export async function publishContainer(c: Cred, creationId: string): Promise<string> {
   return (await call(`${BASE}/${c.userId}/threads_publish`, form({ creation_id: creationId, access_token: c.token }), c.f)).id as string;
 }
+export interface ThreadsReply { id: string; text?: string; username?: string; timestamp?: string; is_reply_owned_by_me?: boolean }
+/** 讀一篇貼文底下的所有留言（整串對話，含留言的留言）。需要 threads_read_replies；沒有權限回傳 null */
+export async function listConversation(c: Cred, mediaId: string): Promise<ThreadsReply[] | null> {
+  try {
+    const r = await call(`${BASE}/${mediaId}/conversation?fields=id,text,username,timestamp,is_reply_owned_by_me&reverse=false&access_token=${encodeURIComponent(c.token)}`, { method: 'GET' }, c.f);
+    return r.data ?? [];
+  } catch (e) {
+    if (e instanceof ThreadsApiError && e.permission) return null;
+    throw e;
+  }
+}
+
 /** 核對用：取得近期已發布貼文 */
 export async function listRecent(c: Cred, limit = 25): Promise<{ id: string; text?: string; timestamp?: string }[]> {
   const r = await call(`${BASE}/${c.userId}/threads?fields=id,text,timestamp&limit=${limit}&access_token=${encodeURIComponent(c.token)}`, { method: 'GET' }, c.f);

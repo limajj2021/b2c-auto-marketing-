@@ -6,7 +6,8 @@ import { hmacBase64, signToken, timingSafeEqual, verifyToken } from '../util/cry
 
 const OAUTH = 'https://graph.threads.net';
 // threads_manage_replies：串文（回覆自己上一則）需要；threads_manage_insights：曝光／互動數據
-export const SCOPES = 'threads_basic,threads_content_publish,threads_manage_replies,threads_manage_insights';
+// threads_read_replies：讀讀者留言，讓系統擬回覆（爆文後跟留言者互動）
+export const SCOPES = 'threads_basic,threads_content_publish,threads_manage_replies,threads_manage_insights,threads_read_replies';
 const STATE_TTL = 600;
 const REFRESH_BEFORE_DAYS = 10;
 

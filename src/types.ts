@@ -81,6 +81,8 @@ export interface Settings {
   nightly_learn: number;
   /** 這個品牌寫文章用的 Gemini 模型；空白用系統預設 */
   ai_model?: string | null;
+  /** 1＝AI 擬好留言回覆就直接送出；0＝放首頁一鍵送出 */
+  auto_reply_comments?: number;
   line_auto_reply_enabled: number;
   daily_gen_limit: number;
   monthly_token_limit: number;
